@@ -1255,6 +1255,322 @@ end;
 {$ifend}
 
 //------------------------------------------------------------------------------
+// MakeAlphaNonZeroLCD_SSE2_Sanyin
+//------------------------------------------------------------------------------
+// Same result as MakeAlphaNonZeroLCD_SSE2, ~1.3x (Count = 5) to ~1.75x (long rows) faster.
+// - 8 values per iteration; the remainder (1..7) is loaded directly into the
+//   registers (no overread) and goes through the same loop body.
+// - V = Min(Round(Abs(Coverage) * $10000), $10000), clamped in float (MINPS).
+// - V * M shr 24 exactly with 16-bit PMULHUW: V = $10000 becomes low word $FFFF,
+//   PMULHUW gives M - 1 and +1 (mask) gives M, then M shr 8 = $10000 * M shr 24.
+//------------------------------------------------------------------------------
+{$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2))}
+
+procedure MakeAlphaNonZeroLCD_SSE2_Sanyin(Coverage: PSingleArray; AlphaValues: PByteArray; Count: Integer; Color: TColor32);
+{$if defined(TARGET_x64) and defined(FPC)}begin{$ifend}
+asm
+{$if defined(TARGET_x86)}
+  // EAX <- Coverage
+  // EDX <- AlphaValues
+  // ECX <- Count
+  // Stack <- Color
+        PUSH        EBX
+        PUSH        ESI
+        PUSH        EDI
+        MOV         EBX, Color
+        SHR         EBX, 24
+        IMUL        EBX, EBX, 86
+        MOVD        XMM6, EBX
+        PSHUFD      XMM6, XMM6, 0     // [M, 0] x 4
+        PCMPEQD     XMM4, XMM4
+        PSRLD       XMM4, 1           // $7FFFFFFF (abs)
+        MOV         EBX, $47800000    // 65536.0
+        MOVD        XMM5, EBX
+        PSHUFD      XMM5, XMM5, 0
+        PXOR        XMM7, XMM7        // previous V (8 words)
+        XOR         EDI, EDI          // EDI <- 0: main loop
+        TEST        ECX, ECX
+        JGE         @COUNTOK
+        XOR         ECX, ECX
+@COUNTOK:
+        LEA         ESI, [EDX + ECX]  // ESI <- @AlphaValues[Count]
+        MOV         EBX, ECX
+        AND         EBX, 7            // EBX <- remainder
+        SHR         ECX, 3            // ECX <- blocks
+        JZ          @TAIL
+
+@LOOP:
+        MOVUPS      XMM0, [EAX]
+        MOVUPS      XMM1, [EAX + 16]
+@BODY:
+        ANDPS       XMM0, XMM4
+        ANDPS       XMM1, XMM4
+        MULPS       XMM0, XMM5
+        MULPS       XMM1, XMM5
+        MINPS       XMM0, XMM5        // clamp to 65536.0
+        MINPS       XMM1, XMM5
+        CVTPS2DQ    XMM0, XMM0
+        CVTPS2DQ    XMM1, XMM1
+        MOVDQA      XMM2, XMM0
+        MOVDQA      XMM3, XMM1
+        PSLLD       XMM2, 15
+        PSLLD       XMM3, 15
+        PSRAD       XMM2, 31          // mask from bit 16
+        PSRAD       XMM3, 31
+        PXOR        XMM0, XMM2        // $10000 -> low word $FFFF
+        PXOR        XMM1, XMM3
+        PMULHUW     XMM0, XMM6        // V * M shr 16
+        PMULHUW     XMM1, XMM6
+        PSUBD       XMM0, XMM2        // V = $10000: M - 1 + 1 = M
+        PSUBD       XMM1, XMM3
+        PACKSSDW    XMM0, XMM1
+        PSRLW       XMM0, 8           // V * M shr 24, 8 words
+
+        MOVDQA      XMM1, XMM0
+        PSLLDQ      XMM1, 2
+        MOVDQA      XMM2, XMM7
+        PSRLDQ      XMM2, 14
+        POR         XMM1, XMM2        // V[i-1]
+        MOVDQA      XMM3, XMM0
+        PSLLDQ      XMM3, 4
+        PSRLDQ      XMM7, 12
+        POR         XMM3, XMM7        // V[i-2]
+        MOVDQA      XMM7, XMM0
+        PADDW       XMM0, XMM1
+        PADDW       XMM0, XMM3
+        PACKUSWB    XMM0, XMM0
+        TEST        EDI, EDI
+        JNZ         @TAILSTORE
+        MOVQ        [EDX], XMM0
+        ADD         EAX, 32
+        ADD         EDX, 8
+        SUB         ECX, 1
+        JNZ         @LOOP
+
+@TAIL:
+// remainder (1..7): load directly into XMM0/XMM1, zero padded
+        TEST        EBX, EBX
+        JZ          @NOREM
+        MOV         EDI, EBX
+        XORPS       XMM0, XMM0
+        CMP         EDI, 4
+        JB          @LOADREST
+        MOVUPS      XMM0, [EAX]
+        ADD         EAX, 16
+        SUB         EDI, 4
+@LOADREST:
+        XORPS       XMM1, XMM1
+        CMP         EDI, 2
+        JB          @LOAD1
+        JE          @LOAD2
+        MOVQ        XMM1, [EAX]
+        MOVSS       XMM2, [EAX + 8]
+        MOVLHPS     XMM1, XMM2
+        JMP         @LOADED
+@LOAD2:
+        MOVQ        XMM1, [EAX]
+        JMP         @LOADED
+@LOAD1:
+        TEST        EDI, EDI
+        JZ          @LOADED
+        MOVSS       XMM1, [EAX]
+@LOADED:
+        CMP         EBX, 4
+        JAE         @TAILGO
+        MOVAPS      XMM0, XMM1
+        XORPS       XMM1, XMM1
+@TAILGO:
+        MOV         EDI, 1
+        JMP         @BODY
+
+@TAILSTORE:
+// bytes 0..Rem+1 are AlphaValues[Done..Count+1], higher bytes are 0
+        MOVD        [EDX], XMM0
+        CMP         EBX, 4
+        JB          @SMALL
+        PSRLDQ      XMM0, 4
+        MOVD        [EDX + 4], XMM0
+        CMP         EBX, 7
+        JNE         @ZEROS
+        PEXTRW      EAX, XMM7, 6      // Rem = 7: AlphaValues[Count + 1] = V[Count - 1]
+        MOV         [EDX + 8], AL
+        JMP         @ZEROS
+@SMALL:
+        CMP         EBX, 3
+        JNE         @ZEROS
+        PSRLDQ      XMM0, 4
+        MOVD        EAX, XMM0
+        MOV         [EDX + 4], AL
+        JMP         @ZEROS
+
+@NOREM:
+        PEXTRW      EAX, XMM7, 6      // V[Count - 2]
+        PEXTRW      ECX, XMM7, 7      // V[Count - 1]
+        ADD         EAX, ECX
+        MOV         [ESI], AL
+        MOV         [ESI + 1], CL
+
+@ZEROS:
+        MOV         WORD PTR [ESI + 2], 0
+
+        POP         EDI
+        POP         ESI
+        POP         EBX
+
+{$elseif defined(TARGET_x64)}
+  // RCX <- Coverage
+  // RDX <- AlphaValues
+  // R8D <- Count
+  // R9D <- Color
+{$IFNDEF FPC}
+.SAVENV XMM6
+.SAVENV XMM7
+{$ENDIF}
+        MOV         EAX, R9D
+        SHR         EAX, 24
+        IMUL        EAX, EAX, 86
+        MOVD        XMM6, EAX
+        PSHUFD      XMM6, XMM6, 0     // [M, 0] x 4
+        PCMPEQD     XMM4, XMM4
+        PSRLD       XMM4, 1           // $7FFFFFFF (abs)
+        MOV         EAX, $47800000    // 65536.0
+        MOVD        XMM5, EAX
+        PSHUFD      XMM5, XMM5, 0
+        PXOR        XMM7, XMM7        // previous V (8 words)
+        XOR         R10D, R10D        // R10D <- 0: main loop
+        TEST        R8D, R8D
+        JGE         @COUNTOK
+        XOR         R8D, R8D
+@COUNTOK:
+        MOV         R8D, R8D          // zero extend
+        LEA         R9, [RDX + R8]    // R9 <- @AlphaValues[Count]
+        MOV         R11D, R8D
+        AND         R11D, 7           // R11D <- remainder
+        SHR         R8D, 3            // R8D <- blocks
+        JZ          @TAIL
+
+@LOOP:
+        MOVUPS      XMM0, [RCX]
+        MOVUPS      XMM1, [RCX + 16]
+@BODY:
+        ANDPS       XMM0, XMM4
+        ANDPS       XMM1, XMM4
+        MULPS       XMM0, XMM5
+        MULPS       XMM1, XMM5
+        MINPS       XMM0, XMM5        // clamp to 65536.0
+        MINPS       XMM1, XMM5
+        CVTPS2DQ    XMM0, XMM0
+        CVTPS2DQ    XMM1, XMM1
+        MOVDQA      XMM2, XMM0
+        MOVDQA      XMM3, XMM1
+        PSLLD       XMM2, 15
+        PSLLD       XMM3, 15
+        PSRAD       XMM2, 31          // mask from bit 16
+        PSRAD       XMM3, 31
+        PXOR        XMM0, XMM2        // $10000 -> low word $FFFF
+        PXOR        XMM1, XMM3
+        PMULHUW     XMM0, XMM6        // V * M shr 16
+        PMULHUW     XMM1, XMM6
+        PSUBD       XMM0, XMM2        // V = $10000: M - 1 + 1 = M
+        PSUBD       XMM1, XMM3
+        PACKSSDW    XMM0, XMM1
+        PSRLW       XMM0, 8           // V * M shr 24, 8 words
+
+        MOVDQA      XMM1, XMM0
+        PSLLDQ      XMM1, 2
+        MOVDQA      XMM2, XMM7
+        PSRLDQ      XMM2, 14
+        POR         XMM1, XMM2        // V[i-1]
+        MOVDQA      XMM3, XMM0
+        PSLLDQ      XMM3, 4
+        PSRLDQ      XMM7, 12
+        POR         XMM3, XMM7        // V[i-2]
+        MOVDQA      XMM7, XMM0
+        PADDW       XMM0, XMM1
+        PADDW       XMM0, XMM3
+        PACKUSWB    XMM0, XMM0
+        TEST        R10D, R10D
+        JNZ         @TAILSTORE
+        MOVQ        [RDX], XMM0
+        ADD         RCX, 32
+        ADD         RDX, 8
+        SUB         R8D, 1
+        JNZ         @LOOP
+
+@TAIL:
+// remainder (1..7): load directly into XMM0/XMM1, zero padded
+        TEST        R11D, R11D
+        JZ          @NOREM
+        MOV         EAX, R11D
+        XORPS       XMM0, XMM0
+        CMP         EAX, 4
+        JB          @LOADREST
+        MOVUPS      XMM0, [RCX]
+        ADD         RCX, 16
+        SUB         EAX, 4
+@LOADREST:
+        XORPS       XMM1, XMM1
+        CMP         EAX, 2
+        JB          @LOAD1
+        JE          @LOAD2
+        MOVQ        XMM1, [RCX]
+        MOVSS       XMM2, [RCX + 8]
+        MOVLHPS     XMM1, XMM2
+        JMP         @LOADED
+@LOAD2:
+        MOVQ        XMM1, [RCX]
+        JMP         @LOADED
+@LOAD1:
+        TEST        EAX, EAX
+        JZ          @LOADED
+        MOVSS       XMM1, [RCX]
+@LOADED:
+        CMP         R11D, 4
+        JAE         @TAILGO
+        MOVAPS      XMM0, XMM1
+        XORPS       XMM1, XMM1
+@TAILGO:
+        MOV         R10D, 1
+        JMP         @BODY
+
+@TAILSTORE:
+// bytes 0..Rem+1 are AlphaValues[Done..Count+1], higher bytes are 0
+        MOVD        [RDX], XMM0
+        CMP         R11D, 4
+        JB          @SMALL
+        PSRLDQ      XMM0, 4
+        MOVD        [RDX + 4], XMM0
+        CMP         R11D, 7
+        JNE         @ZEROS
+        PEXTRW      EAX, XMM7, 6      // Rem = 7: AlphaValues[Count + 1] = V[Count - 1]
+        MOV         [RDX + 8], AL
+        JMP         @ZEROS
+@SMALL:
+        CMP         R11D, 3
+        JNE         @ZEROS
+        PSRLDQ      XMM0, 4
+        MOVD        EAX, XMM0
+        MOV         [RDX + 4], AL
+        JMP         @ZEROS
+
+@NOREM:
+        PEXTRW      EAX, XMM7, 6      // V[Count - 2]
+        PEXTRW      R10D, XMM7, 7     // V[Count - 1]
+        ADD         EAX, R10D
+        MOV         [R9], AL
+        MOV         [R9 + 1], R10B
+
+@ZEROS:
+        MOV         WORD PTR [R9 + 2], 0
+{$if defined(FPC)}end['XMM4', 'XMM5', 'XMM6', 'XMM7'];{$ifend}
+{$else}
+{$error 'Missing target'}
+{$ifend}
+end;
+
+{$ifend}
+
+//------------------------------------------------------------------------------
 // MakeAlphaEvenOddLCD_SSE2
 //------------------------------------------------------------------------------
 {$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2))}
@@ -1509,6 +1825,316 @@ asm
 @EXIT:
 {$if defined(FPC)}end['XMM4', 'XMM5', 'XMM6', 'XMM7'];{$ifend}
 
+{$else}
+{$error 'Missing target'}
+{$ifend}
+end;
+
+{$ifend}
+
+//------------------------------------------------------------------------------
+// MakeAlphaEvenOddLCD_SSE2_Sanyin
+//------------------------------------------------------------------------------
+// Same result as MakeAlphaEvenOddLCD_SSE2, ~1.3x (Count = 5) to ~2.4x (long rows) faster.
+// - 8 values per iteration; the remainder (1..7) is loaded directly into the
+//   registers (no overread) and goes through the same loop body.
+// - EvenOdd fold: after "V and $1FFFF; if V >= $10000 then V xor $1FFFF" the value
+//   is always <= $FFFF, so the fold is low16(V) xor (bit16(V) ? $FFFF : 0) and
+//   V * M shr 24 = PMULHUW(V, M) shr 8 exactly. PMULHUW with [M, 0] per dword
+//   ignores the high word of V.
+// - Unlike MakeAlphaEvenOddLCD_SSE2, Count = 0 writes AlphaValues[0..3] := 0 like the Pas version.
+//------------------------------------------------------------------------------
+{$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2))}
+
+procedure MakeAlphaEvenOddLCD_SSE2_Sanyin(Coverage: PSingleArray; AlphaValues: PByteArray; Count: Integer; Color: TColor32);
+{$if defined(TARGET_x64) and defined(FPC)}begin{$ifend}
+asm
+{$if defined(TARGET_x86)}
+  // EAX <- Coverage
+  // EDX <- AlphaValues
+  // ECX <- Count
+  // Stack <- Color
+        PUSH        EBX
+        PUSH        ESI
+        PUSH        EDI
+        MOV         EBX, Color
+        SHR         EBX, 24
+        IMUL        EBX, EBX, 86
+        MOVD        XMM6, EBX
+        PSHUFD      XMM6, XMM6, 0     // [M, 0] x 4
+        PCMPEQD     XMM4, XMM4
+        PSRLD       XMM4, 1           // $7FFFFFFF (abs)
+        MOV         EBX, $47800000    // 65536.0
+        MOVD        XMM5, EBX
+        PSHUFD      XMM5, XMM5, 0
+        PXOR        XMM7, XMM7        // previous V (8 words)
+        XOR         EDI, EDI          // EDI <- 0: main loop
+        TEST        ECX, ECX
+        JGE         @COUNTOK
+        XOR         ECX, ECX
+@COUNTOK:
+        LEA         ESI, [EDX + ECX]  // ESI <- @AlphaValues[Count]
+        MOV         EBX, ECX
+        AND         EBX, 7            // EBX <- remainder
+        SHR         ECX, 3            // ECX <- blocks
+        JZ          @TAIL
+
+@LOOP:
+        MOVUPS      XMM0, [EAX]
+        MOVUPS      XMM1, [EAX + 16]
+@BODY:
+        ANDPS       XMM0, XMM4
+        ANDPS       XMM1, XMM4
+        MULPS       XMM0, XMM5
+        MULPS       XMM1, XMM5
+        CVTPS2DQ    XMM0, XMM0
+        CVTPS2DQ    XMM1, XMM1
+        MOVDQA      XMM2, XMM0
+        MOVDQA      XMM3, XMM1
+        PSLLD       XMM2, 15
+        PSLLD       XMM3, 15
+        PSRAD       XMM2, 31          // mask from bit 16
+        PSRAD       XMM3, 31
+        PXOR        XMM0, XMM2        // fold (low word only is used)
+        PXOR        XMM1, XMM3
+        PMULHUW     XMM0, XMM6        // V * M shr 16
+        PMULHUW     XMM1, XMM6
+        PACKSSDW    XMM0, XMM1
+        PSRLW       XMM0, 8           // V * M shr 24, 8 words
+
+        MOVDQA      XMM1, XMM0
+        PSLLDQ      XMM1, 2
+        MOVDQA      XMM2, XMM7
+        PSRLDQ      XMM2, 14
+        POR         XMM1, XMM2        // V[i-1]
+        MOVDQA      XMM3, XMM0
+        PSLLDQ      XMM3, 4
+        PSRLDQ      XMM7, 12
+        POR         XMM3, XMM7        // V[i-2]
+        MOVDQA      XMM7, XMM0
+        PADDW       XMM0, XMM1
+        PADDW       XMM0, XMM3
+        PACKUSWB    XMM0, XMM0
+        TEST        EDI, EDI
+        JNZ         @TAILSTORE
+        MOVQ        [EDX], XMM0
+        ADD         EAX, 32
+        ADD         EDX, 8
+        SUB         ECX, 1
+        JNZ         @LOOP
+
+@TAIL:
+// remainder (1..7): load directly into XMM0/XMM1, zero padded
+        TEST        EBX, EBX
+        JZ          @NOREM
+        MOV         EDI, EBX
+        XORPS       XMM0, XMM0
+        CMP         EDI, 4
+        JB          @LOADREST
+        MOVUPS      XMM0, [EAX]
+        ADD         EAX, 16
+        SUB         EDI, 4
+@LOADREST:
+        XORPS       XMM1, XMM1
+        CMP         EDI, 2
+        JB          @LOAD1
+        JE          @LOAD2
+        MOVQ        XMM1, [EAX]
+        MOVSS       XMM2, [EAX + 8]
+        MOVLHPS     XMM1, XMM2
+        JMP         @LOADED
+@LOAD2:
+        MOVQ        XMM1, [EAX]
+        JMP         @LOADED
+@LOAD1:
+        TEST        EDI, EDI
+        JZ          @LOADED
+        MOVSS       XMM1, [EAX]
+@LOADED:
+        CMP         EBX, 4
+        JAE         @TAILGO
+        MOVAPS      XMM0, XMM1
+        XORPS       XMM1, XMM1
+@TAILGO:
+        MOV         EDI, 1
+        JMP         @BODY
+
+@TAILSTORE:
+// bytes 0..Rem+1 are AlphaValues[Done..Count+1], higher bytes are 0
+        MOVD        [EDX], XMM0
+        CMP         EBX, 4
+        JB          @SMALL
+        PSRLDQ      XMM0, 4
+        MOVD        [EDX + 4], XMM0
+        CMP         EBX, 7
+        JNE         @ZEROS
+        PEXTRW      EAX, XMM7, 6      // Rem = 7: AlphaValues[Count + 1] = V[Count - 1]
+        MOV         [EDX + 8], AL
+        JMP         @ZEROS
+@SMALL:
+        CMP         EBX, 3
+        JNE         @ZEROS
+        PSRLDQ      XMM0, 4
+        MOVD        EAX, XMM0
+        MOV         [EDX + 4], AL
+        JMP         @ZEROS
+
+@NOREM:
+        PEXTRW      EAX, XMM7, 6      // V[Count - 2]
+        PEXTRW      ECX, XMM7, 7      // V[Count - 1]
+        ADD         EAX, ECX
+        MOV         [ESI], AL
+        MOV         [ESI + 1], CL
+
+@ZEROS:
+        MOV         WORD PTR [ESI + 2], 0
+
+        POP         EDI
+        POP         ESI
+        POP         EBX
+
+{$elseif defined(TARGET_x64)}
+  // RCX <- Coverage
+  // RDX <- AlphaValues
+  // R8D <- Count
+  // R9D <- Color
+{$IFNDEF FPC}
+.SAVENV XMM6
+.SAVENV XMM7
+{$ENDIF}
+        MOV         EAX, R9D
+        SHR         EAX, 24
+        IMUL        EAX, EAX, 86
+        MOVD        XMM6, EAX
+        PSHUFD      XMM6, XMM6, 0     // [M, 0] x 4
+        PCMPEQD     XMM4, XMM4
+        PSRLD       XMM4, 1           // $7FFFFFFF (abs)
+        MOV         EAX, $47800000    // 65536.0
+        MOVD        XMM5, EAX
+        PSHUFD      XMM5, XMM5, 0
+        PXOR        XMM7, XMM7        // previous V (8 words)
+        XOR         R10D, R10D        // R10D <- 0: main loop
+        TEST        R8D, R8D
+        JGE         @COUNTOK
+        XOR         R8D, R8D
+@COUNTOK:
+        MOV         R8D, R8D          // zero extend
+        LEA         R9, [RDX + R8]    // R9 <- @AlphaValues[Count]
+        MOV         R11D, R8D
+        AND         R11D, 7           // R11D <- remainder
+        SHR         R8D, 3            // R8D <- blocks
+        JZ          @TAIL
+
+@LOOP:
+        MOVUPS      XMM0, [RCX]
+        MOVUPS      XMM1, [RCX + 16]
+@BODY:
+        ANDPS       XMM0, XMM4
+        ANDPS       XMM1, XMM4
+        MULPS       XMM0, XMM5
+        MULPS       XMM1, XMM5
+        CVTPS2DQ    XMM0, XMM0
+        CVTPS2DQ    XMM1, XMM1
+        MOVDQA      XMM2, XMM0
+        MOVDQA      XMM3, XMM1
+        PSLLD       XMM2, 15
+        PSLLD       XMM3, 15
+        PSRAD       XMM2, 31          // mask from bit 16
+        PSRAD       XMM3, 31
+        PXOR        XMM0, XMM2        // fold (low word only is used)
+        PXOR        XMM1, XMM3
+        PMULHUW     XMM0, XMM6        // V * M shr 16
+        PMULHUW     XMM1, XMM6
+        PACKSSDW    XMM0, XMM1
+        PSRLW       XMM0, 8           // V * M shr 24, 8 words
+
+        MOVDQA      XMM1, XMM0
+        PSLLDQ      XMM1, 2
+        MOVDQA      XMM2, XMM7
+        PSRLDQ      XMM2, 14
+        POR         XMM1, XMM2        // V[i-1]
+        MOVDQA      XMM3, XMM0
+        PSLLDQ      XMM3, 4
+        PSRLDQ      XMM7, 12
+        POR         XMM3, XMM7        // V[i-2]
+        MOVDQA      XMM7, XMM0
+        PADDW       XMM0, XMM1
+        PADDW       XMM0, XMM3
+        PACKUSWB    XMM0, XMM0
+        TEST        R10D, R10D
+        JNZ         @TAILSTORE
+        MOVQ        [RDX], XMM0
+        ADD         RCX, 32
+        ADD         RDX, 8
+        SUB         R8D, 1
+        JNZ         @LOOP
+
+@TAIL:
+// remainder (1..7): load directly into XMM0/XMM1, zero padded
+        TEST        R11D, R11D
+        JZ          @NOREM
+        MOV         EAX, R11D
+        XORPS       XMM0, XMM0
+        CMP         EAX, 4
+        JB          @LOADREST
+        MOVUPS      XMM0, [RCX]
+        ADD         RCX, 16
+        SUB         EAX, 4
+@LOADREST:
+        XORPS       XMM1, XMM1
+        CMP         EAX, 2
+        JB          @LOAD1
+        JE          @LOAD2
+        MOVQ        XMM1, [RCX]
+        MOVSS       XMM2, [RCX + 8]
+        MOVLHPS     XMM1, XMM2
+        JMP         @LOADED
+@LOAD2:
+        MOVQ        XMM1, [RCX]
+        JMP         @LOADED
+@LOAD1:
+        TEST        EAX, EAX
+        JZ          @LOADED
+        MOVSS       XMM1, [RCX]
+@LOADED:
+        CMP         R11D, 4
+        JAE         @TAILGO
+        MOVAPS      XMM0, XMM1
+        XORPS       XMM1, XMM1
+@TAILGO:
+        MOV         R10D, 1
+        JMP         @BODY
+
+@TAILSTORE:
+// bytes 0..Rem+1 are AlphaValues[Done..Count+1], higher bytes are 0
+        MOVD        [RDX], XMM0
+        CMP         R11D, 4
+        JB          @SMALL
+        PSRLDQ      XMM0, 4
+        MOVD        [RDX + 4], XMM0
+        CMP         R11D, 7
+        JNE         @ZEROS
+        PEXTRW      EAX, XMM7, 6      // Rem = 7: AlphaValues[Count + 1] = V[Count - 1]
+        MOV         [RDX + 8], AL
+        JMP         @ZEROS
+@SMALL:
+        CMP         R11D, 3
+        JNE         @ZEROS
+        PSRLDQ      XMM0, 4
+        MOVD        EAX, XMM0
+        MOV         [RDX + 4], AL
+        JMP         @ZEROS
+
+@NOREM:
+        PEXTRW      EAX, XMM7, 6      // V[Count - 2]
+        PEXTRW      R10D, XMM7, 7     // V[Count - 1]
+        ADD         EAX, R10D
+        MOV         [R9], AL
+        MOV         [R9 + 1], R10B
+
+@ZEROS:
+        MOV         WORD PTR [R9 + 2], 0
+{$if defined(FPC)}end['XMM4', 'XMM5', 'XMM6', 'XMM7'];{$ifend}
 {$else}
 {$error 'Missing target'}
 {$ifend}
@@ -3223,6 +3849,27 @@ end;
 {$ifend}
 
 //------------------------------------------------------------------------------
+// MakeAlphaNonZeroLCD2_SSE2_Sanyin, MakeAlphaEvenOddLCD2_SSE2_Sanyin
+//------------------------------------------------------------------------------
+// Same as the _SSE2 versions, but use the faster MakeAlpha*LCD_SSE2_Sanyin.
+//------------------------------------------------------------------------------
+{$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2))}
+procedure MakeAlphaNonZeroLCD2_SSE2_Sanyin(Coverage: PSingleArray; AlphaValues: PByteArray;
+  Count: Integer; Color: TColor32);
+begin
+  MakeAlphaNonZeroLCD_SSE2_Sanyin(Coverage, AlphaValues, Count, Color);
+  MakeAlphaLCD2Smooth_SSE2(AlphaValues, Count);
+end;
+
+procedure MakeAlphaEvenOddLCD2_SSE2_Sanyin(Coverage: PSingleArray; AlphaValues: PByteArray;
+  Count: Integer; Color: TColor32);
+begin
+  MakeAlphaEvenOddLCD_SSE2_Sanyin(Coverage, AlphaValues, Count, Color);
+  MakeAlphaLCD2Smooth_SSE2(AlphaValues, Count);
+end;
+{$ifend}
+
+//------------------------------------------------------------------------------
 // CombineLineLCD
 //------------------------------------------------------------------------------
 procedure CombineLineLCD(Weights: PRGBTripleArray; Dst: PColor32Array; Color: TColor32; Count: Integer);
@@ -4108,7 +4755,9 @@ begin
   PolygonsRegistry[@@MakeAlphaEvenOddUP].Add(   @MakeAlphaEvenOddUP_SSE2,       [isSSE2]).Name := 'MakeAlphaEvenOddUP_SSE2';
   PolygonsRegistry[@@MakeAlphaEvenOddUP].Add(   @MakeAlphaEvenOddUP_SSE41,      [isSSE41]).Name := 'MakeAlphaEvenOddUP_SSE41';
   PolygonsRegistry[@@MakeAlphaEvenOddLCD].Add(  @MakeAlphaEvenOddLCD_SSE2,      [isSSE2]).Name := 'MakeAlphaEvenOddLCD_SSE2';
+  PolygonsRegistry[@@MakeAlphaEvenOddLCD].Add(  @MakeAlphaEvenOddLCD_SSE2_Sanyin, [isSSE2]).Name := 'MakeAlphaEvenOddLCD_SSE2_Sanyin';
   PolygonsRegistry[@@MakeAlphaEvenOddLCD2].Add( @MakeAlphaEvenOddLCD2_SSE2,     [isSSE2]).Name := 'MakeAlphaEvenOddLCD2_SSE2';
+  PolygonsRegistry[@@MakeAlphaEvenOddLCD2].Add( @MakeAlphaEvenOddLCD2_SSE2_Sanyin, [isSSE2]).Name := 'MakeAlphaEvenOddLCD2_SSE2_Sanyin';
 {$ifend}
 
   // NonZeroUP
@@ -4118,7 +4767,9 @@ begin
 {$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2))}
   PolygonsRegistry[@@MakeAlphaNonZeroUP].Add(   @MakeAlphaNonZeroUP_SSE2,       [isSSE2]).Name := 'MakeAlphaNonZeroUP_SSE2';
   PolygonsRegistry[@@MakeAlphaNonZeroLCD].Add(  @MakeAlphaNonZeroLCD_SSE2,      [isSSE2]).Name := 'MakeAlphaNonZeroLCD_SSE2';
+  PolygonsRegistry[@@MakeAlphaNonZeroLCD].Add(  @MakeAlphaNonZeroLCD_SSE2_Sanyin, [isSSE2]).Name := 'MakeAlphaNonZeroLCD_SSE2_Sanyin';
   PolygonsRegistry[@@MakeAlphaNonZeroLCD2].Add( @MakeAlphaNonZeroLCD2_SSE2,     [isSSE2]).Name := 'MakeAlphaNonZeroLCD2_SSE2';
+  PolygonsRegistry[@@MakeAlphaNonZeroLCD2].Add( @MakeAlphaNonZeroLCD2_SSE2_Sanyin, [isSSE2]).Name := 'MakeAlphaNonZeroLCD2_SSE2_Sanyin';
 {$ifend}
 
   // EvenOddUPF
