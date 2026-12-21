@@ -198,6 +198,9 @@ type
 // TPolygonRenderer32LCD
 //------------------------------------------------------------------------------
   TPolygonRenderer32LCD = class(TPolygonRenderer32VPR)
+  private
+    FClipLeft: Integer;                 // Pixels outside FClipLeft..FClipRight-1 are not drawn
+    FClipRight: Integer;
   protected
     procedure RenderSpan(const Span: TValueSpan; DstY: Integer); override;
   public
@@ -515,6 +518,27 @@ var
   // PolygonRendererList contains only renderers that inherit from TPolygonRenderer32
   PolygonRendererList: TPolygonRendererList;
   DefaultPolygonRendererClass: TPolygonRenderer32Class = TPolygonRenderer32VPR;
+
+
+//------------------------------------------------------------------------------
+//
+//      LCD rendering
+//
+//------------------------------------------------------------------------------
+// Used internally by the LCD renderers.
+//------------------------------------------------------------------------------
+const
+  // Size of the weight buffer, in addition to one byte per value in the span
+  LCDWeightPadding = 11;
+
+// Returns the rect to clip the polygon with. The polygon and the returned rect are
+// scaled by 3 horizontally. Pixels outside ClipLeft..ClipRight-1 must not be drawn.
+function GetClipRectLCD(const ClipRect: TFloatRect; BitmapWidth: Integer;
+  out ClipLeft, ClipRight: Integer): TFloatRect;
+
+// Dst is the start of the scanline. Soft selects the filter of TPolygonRenderer32LCD2.
+procedure RenderSpanLCD(const Span: TValueSpan; Dst: PColor32Array; Weights: Pointer;
+  Color: TColor32; FillMode: TPolyFillMode; Soft: Boolean; ClipLeft, ClipRight: Integer);
 
 
 //------------------------------------------------------------------------------
@@ -3610,6 +3634,79 @@ end;
 
 //------------------------------------------------------------------------------
 //
+//      LCD rendering
+//
+//------------------------------------------------------------------------------
+function GetClipRectLCD(const ClipRect: TFloatRect; BitmapWidth: Integer;
+  out ClipLeft, ClipRight: Integer): TFloatRect;
+begin
+  // The LCD filter spreads the color to the pixels to the left and right, also
+  // across the clip rect, so the result of the filter must be clipped too.
+  ClipLeft := Floor(ClipRect.Left);
+  ClipRight := Ceil(ClipRect.Right);
+
+  // The polygon is clipped one pixel outside the clip rect, so the filter has the
+  // values it needs at the edges. A fractional edge is anti-aliased instead.
+  Result := ClipRect;
+  if (Result.Left = ClipLeft) and (ClipLeft > 0) then
+    Result.Left := Result.Left - 1;
+  if (Result.Right = ClipRight) and (ClipRight < BitmapWidth) then
+    Result.Right := Result.Right + 1;
+  Result.Left := Result.Left * 3;
+  Result.Right := Result.Right * 3;
+end;
+
+//------------------------------------------------------------------------------
+
+procedure RenderSpanLCD(const Span: TValueSpan; Dst: PColor32Array; Weights: Pointer;
+  Color: TColor32; FillMode: TPolyFillMode; Soft: Boolean; ClipLeft, ClipRight: Integer);
+const
+  PADDING = 5;
+  MakeAlpha: array [Boolean, TPolyFillMode] of TMakeAlphaProcLCD = (
+    (MakeAlphaEvenOddLCD, MakeAlphaNonZeroLCD),
+    (MakeAlphaEvenOddLCD2, MakeAlphaNonZeroLCD2)
+  );
+var
+  AlphaValues: PByteArray;
+  Count: Integer;
+  X, Offset, Skip: Integer;
+begin
+  AlphaValues := Weights;
+  Count := Span.HighX - Span.LowX + 1;
+  X := DivMod(Span.LowX, 3, Offset);
+
+  AlphaValues[0] := 0;
+  AlphaValues[1] := 0;
+  AlphaValues[2] := 0;
+  AlphaValues[3] := 0;
+  AlphaValues[4] := 0;
+  if (X > 0) then
+  begin
+    Dec(X);
+    Inc(Offset, 3);
+  end;
+
+  MakeAlpha[Soft, FillMode](Span.Values, PByteArray(@AlphaValues[PADDING]), Count, Color);
+
+  // Number of pixels, rounded up
+  Count := (Offset + Count + 2) div 3;
+
+  // The soft filter is one value wider to the left
+  if (Soft) then
+    Dec(Offset);
+
+  // Clip the result
+  Skip := Max(0, ClipLeft - X);
+  Inc(X, Skip);
+  Count := Min(Count - Skip, ClipRight - X);
+
+  if (Count > 0) then
+    CombineLineLCD(@AlphaValues[PADDING - Offset + Skip * 3], PColor32Array(@Dst[X]), Color, Count);
+end;
+
+
+//------------------------------------------------------------------------------
+//
 //      TPolygonRenderer32LCD
 //
 //------------------------------------------------------------------------------
@@ -3626,10 +3723,7 @@ begin
   begin
     APoints := ScalePolyPolygon(Points, 3, 1);
 
-    R.Top := ClipRect.Top;
-    R.Bottom := ClipRect.Bottom;
-    R.Left := ClipRect.Left * 3;
-    R.Right := ClipRect.Right * 3;
+    R := GetClipRectLCD(ClipRect, Bitmap.Width, FClipLeft, FClipRight);
 
     RenderPolyPolygon(APoints, R, RenderSpan);
   end;
@@ -3654,44 +3748,24 @@ end;
 //------------------------------------------------------------------------------
 
 {$W+}
-procedure TPolygonRenderer32LCD.RenderSpan(const Span: TValueSpan;
-  DstY: Integer);
-const
-  PADDING = 5;
+procedure TPolygonRenderer32LCD.RenderSpan(const Span: TValueSpan; DstY: Integer);
 var
-  AlphaValues: PByteArray;
+  Weights: Pointer;
   Count: Integer;
-  X, Offset: Integer;
-const
-  MakeAlpha: array [TPolyFillMode] of TMakeAlphaProcLCD = (MakeAlphaEvenOddLCD, MakeAlphaNonZeroLCD);
 begin
   Count := Span.HighX - Span.LowX + 1;
-  X := DivMod(Span.LowX, 3, Offset);
-
-  // Left Padding + Right Padding + Filter Width = 2 + 2 + 2 = 6
 {$IFDEF USESTACKALLOC}
-  AlphaValues := StackAlloc((Count + 6 + PADDING) * SizeOf(Byte));
+  Weights := StackAlloc(Count + LCDWeightPadding);
 {$ELSE}
-  GetMem(AlphaValues, (Count + 6 + PADDING) * SizeOf(Byte));
+  GetMem(Weights, Count + LCDWeightPadding);
 {$ENDIF}
-  AlphaValues[0] := 0;
-  AlphaValues[1] := 0;
-  AlphaValues[2] := 0;
-  AlphaValues[3] := 0;
-  AlphaValues[4] := 0;
-  if (X > 0) then
-  begin
-    Dec(X);
-    Inc(Offset, 3);
-  end;
 
-  MakeAlpha[FFillMode](Span.Values, PByteArray(@AlphaValues[PADDING]), Count, FColor);
-  CombineLineLCD(@AlphaValues[PADDING - Offset], PColor32Array(@Bitmap.ScanLine[DstY][X]), FColor, (Count + Offset + 2) div 3);
+  RenderSpanLCD(Span, PColor32Array(Bitmap.ScanLine[DstY]), Weights, FColor, FFillMode, False, FClipLeft, FClipRight);
 
 {$IFDEF USESTACKALLOC}
-  StackFree(AlphaValues);
+  StackFree(Weights);
 {$ELSE}
-  FreeMem(AlphaValues);
+  FreeMem(Weights);
 {$ENDIF}
 end;
 {$W-}
@@ -3704,44 +3778,23 @@ end;
 //------------------------------------------------------------------------------
 {$W+}
 procedure TPolygonRenderer32LCD2.RenderSpan(const Span: TValueSpan; DstY: Integer);
-const
-  PADDING = 5;
 var
-  AlphaValues: PByteArray;
+  Weights: Pointer;
   Count: Integer;
-  X, Offset: Integer;
-const
-  MakeAlpha: array [TPolyFillMode] of TMakeAlphaProcLCD = (MakeAlphaEvenOddLCD2, MakeAlphaNonZeroLCD2);
 begin
   Count := Span.HighX - Span.LowX + 1;
-  X := DivMod(Span.LowX, 3, Offset);
-
-  // Left Padding + Right Padding + Filter Width = 2 + 2 + 2 = 6
 {$IFDEF USESTACKALLOC}
-  AlphaValues := StackAlloc((Count + 6 + PADDING) * SizeOf(Byte));
+  Weights := StackAlloc(Count + LCDWeightPadding);
 {$ELSE}
-  GetMem(AlphaValues, (Count + 6 + PADDING) * SizeOf(Byte));
+  GetMem(Weights, Count + LCDWeightPadding);
 {$ENDIF}
-  AlphaValues[0] := 0;
-  AlphaValues[1] := 0;
-  AlphaValues[2] := 0;
-  AlphaValues[3] := 0;
-  AlphaValues[4] := 0;
-  if (X > 0) then
-  begin
-    Dec(X);
-    Inc(Offset, 3);
-  end;
 
-  Dec(Offset, 1);
-  MakeAlpha[FFillMode](Span.Values, PByteArray(@AlphaValues[PADDING]), Count, FColor);
-  Inc(Count);
-  CombineLineLCD(@AlphaValues[PADDING - Offset], PColor32Array(@Bitmap.ScanLine[DstY][X]), FColor, (Count + Offset + 2) div 3);
+  RenderSpanLCD(Span, PColor32Array(Bitmap.ScanLine[DstY]), Weights, FColor, FFillMode, True, FClipLeft, FClipRight);
 
 {$IFDEF USESTACKALLOC}
-  StackFree(AlphaValues);
+  StackFree(Weights);
 {$ELSE}
-  FreeMem(AlphaValues);
+  FreeMem(Weights);
 {$ENDIF}
 end;
 {$W-}
