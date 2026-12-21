@@ -60,6 +60,38 @@ procedure RenderPolygon(const Points: TArrayOfFloatPoint; const ClipRect: TFloat
 
 
 //------------------------------------------------------------------------------
+//
+//      BuildScanLines / RenderScanline
+//
+//------------------------------------------------------------------------------
+// The steps of RenderPolyPolygon. Used by TPolygonRenderer32VPRMT.
+// Must be called with the rounding mode set to rmDown.
+//------------------------------------------------------------------------------
+type
+  PLineSegment = ^TLineSegment;
+  TLineSegment = array [0..1] of TFloatPoint;
+
+  PLineSegmentArray = ^TLineSegmentArray;
+  TLineSegmentArray = array [0..0] of TLineSegment;
+
+  TScanLine = record
+    Segments: PLineSegmentArray;
+    Count: Integer;
+    Y: Integer;
+  end;
+  PScanLineArray = ^TScanLineArray;
+  TScanLineArray = array [0..0] of TScanLine;
+
+  // Optional memory allocator, used instead of GetMem
+  TVPRAllocFunc = function(Data: Pointer; Size: Integer): Pointer;
+
+procedure BuildScanLines(const Points: TArrayOfArrayOfFloatPoint; out ScanLines: PScanLineArray;
+  out ScanLineCount: Integer; Alloc: TVPRAllocFunc = nil; AllocData: Pointer = nil);
+
+procedure RenderScanline(var ScanLine: TScanLine; RenderProc: TRenderSpanProc; Data: Pointer; SpanData: PSingleArray; ClipX1, ClipX2: Integer);
+
+
+//------------------------------------------------------------------------------
 //------------------------------------------------------------------------------
 //------------------------------------------------------------------------------
 
@@ -187,22 +219,6 @@ this would be by preprocessing the polygons and remove intersections. I
 believe this very problem exists in AGG and FreeType too.
 
 *)
-
-type
-  PLineSegment = ^TLineSegment;
-  TLineSegment = array [0..1] of TFloatPoint;
-
-  PLineSegmentArray = ^TLineSegmentArray;
-  TLineSegmentArray = array [0..0] of TLineSegment;
-
-  TScanLine = record
-    Segments: PLineSegmentArray;
-    Count: Integer;
-    Y: Integer;
-  end;
-  TScanLines = array of TScanLine;
-  PScanLineArray = ^TScanLineArray;
-  TScanLineArray = array [0..0] of TScanLine;
 
 
 //------------------------------------------------------------------------------
@@ -920,7 +936,16 @@ end;
 //      BuildScanLines
 //
 //------------------------------------------------------------------------------
-procedure BuildScanLines(const Points: TArrayOfArrayOfFloatPoint; out ScanLines: TScanLines);
+function AllocMemory(Size: Integer; Alloc: TVPRAllocFunc; AllocData: Pointer): Pointer; {$IFDEF USEINLINING} inline; {$ENDIF}
+begin
+  if Assigned(Alloc) then
+    Result := Alloc(AllocData, Size)
+  else
+    GetMem(Result, Size);
+end;
+
+procedure BuildScanLines(const Points: TArrayOfArrayOfFloatPoint; out ScanLines: PScanLineArray;
+  out ScanLineCount: Integer; Alloc: TVPRAllocFunc; AllocData: Pointer);
 var
   PolygonIndex, MaxPolygon, MaxVertex: Integer;
   i, Y0,Y1,Y, YMin,YMax: Integer;
@@ -929,6 +954,8 @@ var
   pPoint1, PPoint2: PFloatPoint;
   pScanLines: PScanLineArray;
 begin
+  ScanLines := nil;
+  ScanLineCount := 0;
 
   (*
   ** Determine range of Y values (i.e. number of scanlines)
@@ -959,7 +986,9 @@ begin
   if YMin > YMax then
     Exit;
 
-  SetLength(ScanLines, YMax - YMin + 2);
+  ScanLineCount := YMax - YMin + 2;
+  ScanLines := AllocMemory(ScanLineCount * SizeOf(TScanLine), Alloc, AllocData);
+  FillChar(ScanLines^, ScanLineCount * SizeOf(TScanLine), 0);
 
   // Offset scanline pointer so we don't have to offset the Y coordinate
   pScanLines := @ScanLines[-YMin];
@@ -1026,12 +1055,12 @@ begin
   ** Allocate memory
   *)
   SegmentCount := 0;
-  for i := 0 to High(ScanLines) do
+  for i := 0 to ScanLineCount - 1 do
   begin
     // Adjust running fragment count
     Inc(SegmentCount, ScanLines[i].Count);
 
-    GetMem(ScanLines[i].Segments, SegmentCount * SizeOf(TLineSegment));
+    ScanLines[i].Segments := AllocMemory(SegmentCount * SizeOf(TLineSegment), Alloc, AllocData);
 
     ScanLines[i].Count := 0;
     ScanLines[i].Y := YMin + i;
@@ -1105,8 +1134,8 @@ end;
 procedure RenderPolyPolygon(const Points: TArrayOfArrayOfFloatPoint;
   const ClipRect: TFloatRect; const RenderProc: TRenderSpanProc; Data: Pointer);
 var
-  ScanLines: TScanLines;
-  I, Len: Integer;
+  ScanLines: PScanLineArray;
+  I, Len, ScanLineCount: Integer;
   Poly: TArrayOfArrayOfFloatPoint;
   CX1, CX2: Integer;
   SpanData: PSingleArray;
@@ -1134,11 +1163,14 @@ begin
   SavedRoundingMode := SetRoundMode(rmDown);
 {$ifend}
 {$ifend}
+  ScanLines := nil;
+  ScanLineCount := 0;
+  SpanData := nil;
   try
 
-    BuildScanLines(Poly, ScanLines);
+    BuildScanLines(Poly, ScanLines, ScanLineCount);
 
-    if (Length(ScanLines) > 0) then
+    if (ScanLineCount > 0) then
     begin
       CX1 := PolyFloor(ClipRect.Left);
       CX2 := PolyCeil(ClipRect.Right) - 1;
@@ -1149,16 +1181,20 @@ begin
 
       FillLongWord(SpanData^, I, 0);
 
-      for I := 0 to High(ScanLines) do
-      begin
+      for I := 0 to ScanLineCount - 1 do
         RenderScanline(ScanLines[I], RenderProc, Data, @SpanData[-CX1 + 1], CX1, CX2);
-        FreeMem(ScanLines[I].Segments);
-      end;
-
-      FreeMem(SpanData);
     end;
 
   finally
+    // Also free the memory if RenderProc raised an exception
+    if (ScanLines <> nil) then
+    begin
+      for I := 0 to ScanLineCount - 1 do
+        FreeMem(ScanLines[I].Segments);
+      FreeMem(ScanLines);
+    end;
+    FreeMem(SpanData);
+
     SetRoundMode(SavedRoundingMode);
 {$if defined(TARGET_x86)}
     SetSSERoundMode(SavedRoundingModeSSE2);
