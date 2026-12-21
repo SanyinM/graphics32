@@ -25,8 +25,6 @@ object MainForm: TMainForm
     AutoSnap = False
     Beveled = True
     ResizeStyle = rsUpdate
-    ExplicitTop = 350
-    ExplicitWidth = 746
   end
   object PnlTop: TPanel
     Left = 0
@@ -68,13 +66,10 @@ object MainForm: TMainForm
       Align = alLeft
       Caption = 'Benchmark Settings'
       TabOrder = 0
-      DesignSize = (
-        319
-        214)
       object LblTest: TLabel
         Left = 14
         Top = 34
-        Width = 23
+        Width = 22
         Height = 13
         Caption = '&Test:'
         Color = clBtnFace
@@ -92,6 +87,22 @@ object MainForm: TMainForm
         FocusControl = CmbRenderer
         ParentColor = False
         Transparent = False
+      end
+      object LblThreads: TLabel
+        Left = 190
+        Top = 122
+        Width = 43
+        Height = 13
+        Caption = 'T&hreads:'
+        FocusControl = SpinThreads
+      end
+      object LblBatch: TLabel
+        Left = 190
+        Top = 150
+        Width = 32
+        Height = 13
+        Caption = 'Bat&ch:'
+        FocusControl = SpinBatch
       end
       object BtnBenchmark: TButton
         Left = 14
@@ -117,6 +128,7 @@ object MainForm: TMainForm
         Height = 21
         Style = csDropDownList
         TabOrder = 1
+        OnChange = ThreadSettingsChange
       end
       object CbxAllTests: TCheckBox
         Left = 14
@@ -133,6 +145,7 @@ object MainForm: TMainForm
         Height = 19
         Caption = 'Benchmark all renderers'
         TabOrder = 3
+        OnClick = ThreadSettingsChange
       end
       object BtnExit: TButton
         Left = 164
@@ -151,6 +164,40 @@ object MainForm: TMainForm
         Hint = 'Enable batching for renderers that support it'
         Caption = 'Enable batching'
         TabOrder = 6
+      end
+      object CbxAutoThreads: TCheckBox
+        Left = 190
+        Top = 98
+        Width = 113
+        Height = 19
+        Hint = 'One thread per processor, for the renderers that support threads'
+        Caption = 'Auto threads'
+        Checked = True
+        State = cbChecked
+        TabOrder = 7
+        OnClick = ThreadSettingsChange
+      end
+      object SpinThreads: TSpinEdit
+        Left = 240
+        Top = 119
+        Width = 63
+        Height = 22
+        Hint = 'Number of threads, for the renderers that support threads'
+        MaxValue = 64
+        MinValue = 1
+        TabOrder = 8
+        Value = 4
+      end
+      object SpinBatch: TSpinEdit
+        Left = 240
+        Top = 147
+        Width = 63
+        Height = 22
+        Hint = 'Number of times the test is drawn in each batch'
+        MaxValue = 10000
+        MinValue = 1
+        TabOrder = 9
+        Value = 100
       end
     end
     object GbxResults: TGroupBox

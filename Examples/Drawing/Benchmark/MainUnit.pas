@@ -51,7 +51,7 @@ uses
 {$ifdef MSWINDOWS}
   Windows, Messages,
 {$endif}
-  SysUtils, Classes, Graphics, StdCtrls, Controls, Forms, Dialogs, ExtCtrls,
+  SysUtils, Classes, Graphics, StdCtrls, Controls, Forms, Dialogs, ExtCtrls, Spin,
   GR32_Image,
   GR32_Paths,
   GR32,
@@ -94,13 +94,22 @@ type
     PnlTop: TPanel;
     Splitter1: TSplitter;
     CheckBoxBatch: TCheckBox;
+    CbxAutoThreads: TCheckBox;
+    LblThreads: TLabel;
+    SpinThreads: TSpinEdit;
+    LblBatch: TLabel;
+    SpinBatch: TSpinEdit;
     procedure FormCreate(Sender: TObject);
     procedure BtnBenchmarkClick(Sender: TObject);
     procedure ImgResize(Sender: TObject);
     procedure BtnExitClick(Sender: TObject);
     procedure FormShow(Sender: TObject);
+    procedure ThreadSettingsChange(Sender: TObject);
   private
     Profiling: boolean;
+    function SupportsThreads(RendererClass: TPolygonRenderer32Class): boolean;
+    function ThreadCount: integer;
+    procedure UpdateThreadControls;
     procedure RunTest(RendererClass: TPolygonRenderer32Class; TestProc: TTestProc; Samples: integer = TEST_SAMPLES; TestTime: integer = TEST_DURATION);
     procedure WriteTestResult(OperationsPerSecond: Integer);
 {$ifdef MSWINDOWS}
@@ -123,6 +132,7 @@ uses
   GR32_Resamplers,
   GR32_Backends,
   GR32_VPR2,
+  GR32_Polygons.MT,
   GR32_Polygons.GDI,
 {$ifndef FPC}
   GR32_Polygons.GDIPlus,
@@ -144,8 +154,48 @@ begin
 end;
 
 procedure TMainForm.WriteTestResult(OperationsPerSecond: Integer);
+var
+  Name: string;
 begin
-  MemoLog.Lines.Add(Format('%-40s %8.0n', [cmbRenderer.Text, OperationsPerSecond*1.0]));
+  Name := cmbRenderer.Text;
+  if SupportsThreads(TPolygonRenderer32Class(PolygonRendererList[CmbRenderer.ItemIndex])) then
+  begin
+    if (ThreadCount = 0) then
+      Name := Name + ' (auto)'
+    else
+      Name := Format('%s (%d threads)', [Name, ThreadCount]);
+  end;
+  MemoLog.Lines.Add(Format('%-40s %8.0n', [Name, OperationsPerSecond*1.0]));
+end;
+
+function TMainForm.SupportsThreads(RendererClass: TPolygonRenderer32Class): boolean;
+begin
+  Result := RendererClass.InheritsFrom(TPolygonRenderer32VPRMT);
+end;
+
+// Number of threads for the renderers that support it; 0 = one per processor
+function TMainForm.ThreadCount: integer;
+begin
+  if CbxAutoThreads.Checked then
+    Result := 0
+  else
+    Result := SpinThreads.Value;
+end;
+
+procedure TMainForm.UpdateThreadControls;
+var
+  Supported: boolean;
+begin
+  Supported := (CbxAllRenderers.Checked) or
+    (SupportsThreads(TPolygonRenderer32Class(PolygonRendererList[CmbRenderer.ItemIndex])));
+  CbxAutoThreads.Enabled := Supported;
+  LblThreads.Enabled := Supported and (not CbxAutoThreads.Checked);
+  SpinThreads.Enabled := LblThreads.Enabled;
+end;
+
+procedure TMainForm.ThreadSettingsChange(Sender: TObject);
+begin
+  UpdateThreadControls;
 end;
 
 procedure TMainForm.RunTest(RendererClass: TPolygonRenderer32Class; TestProc: TTestProc; Samples, TestTime: integer);
@@ -173,11 +223,13 @@ begin
     Iterations := 5000;
     TestTime := 0;
   end else
-    Iterations := 10;
+    Iterations := Max(1, SpinBatch.Value);
 
   Canvas := TCanvas32.Create(Img.Bitmap);
   try
     Canvas.Renderer := RendererClass.Create;
+    if (Canvas.Renderer is TPolygonRenderer32VPRMT) then
+      TPolygonRenderer32VPRMT(Canvas.Renderer).ThreadCount := ThreadCount;
 
     try
       Img.Bitmap.BeginUpdate;
@@ -506,6 +558,8 @@ begin
   CmbTest.ItemIndex := 0;
   PolygonRendererList.GetClassNames(CmbRenderer.Items);
   CmbRenderer.ItemIndex := 0;
+  SpinThreads.Value := TThread.ProcessorCount;
+  UpdateThreadControls;
   Img.SetupBitmap(True, clWhite32);
 end;
 
@@ -696,6 +750,8 @@ initialization
   // We're not interested in the ClearType rasterizers
   UnregisterPolygonRenderer(TPolygonRenderer32LCD);
   UnregisterPolygonRenderer(TPolygonRenderer32LCD2);
+  UnregisterPolygonRenderer(TPolygonRenderer32LCDMT);
+  UnregisterPolygonRenderer(TPolygonRenderer32LCD2MT);
 {$ifend}
 
   RegisterTest('Ellipses', EllipseTest);
