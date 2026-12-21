@@ -3552,7 +3552,7 @@ begin
     for i := 0 to High(Points) do
       if (Length(Points[i]) > 0) then
       begin
-        if (GR32.IntersectRect(ChangeRect, MakeRect(ClipRect, rrOutside), MakeRect(PolygonBounds(Points[i])))) then
+        if (GR32.IntersectRect(ChangeRect, MakeRect(ClipRect, rrOutside), MakeRect(PolygonBounds(Points[i]), rrOutside))) then
           Bitmap.Changed(ChangeRect);
       end;
   end;
@@ -3641,7 +3641,10 @@ begin
     for i := 0 to High(Points) do
       if (Length(Points[i]) > 0) then
       begin
-        if (GR32.IntersectRect(ChangeRect, MakeRect(ClipRect, rrOutside), MakeRect(PolygonBounds(Points[i])))) then
+        // The LCD filter also affects the pixels to the left and right
+        ChangeRect := MakeRect(PolygonBounds(Points[i]), rrOutside);
+        GR32.InflateRect(ChangeRect, 1, 0);
+        if (GR32.IntersectRect(ChangeRect, ChangeRect, MakeRect(ClipRect, rrOutside))) then
           Bitmap.Changed(ChangeRect);
       end;
   end;
