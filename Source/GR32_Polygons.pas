@@ -529,7 +529,7 @@ var
 //------------------------------------------------------------------------------
 const
   // Size of the weight buffer, in addition to one byte per value in the span
-  LCDWeightPadding = 11;
+  LCDWeightPadding = 12;
 
 // Returns the rect to clip the polygon with. The polygon and the returned rect are
 // scaled by 3 horizontally. Pixels outside ClipLeft..ClipRight-1 must not be drawn.
@@ -3662,6 +3662,8 @@ procedure RenderSpanLCD(const Span: TValueSpan; Dst: PColor32Array; Weights: Poi
   Color: TColor32; FillMode: TPolyFillMode; Soft: Boolean; ClipLeft, ClipRight: Integer);
 const
   PADDING = 5;
+  // Number of values the filters add to the right of the span
+  FilterWidth: array [Boolean] of Integer = (2, 3);
   MakeAlpha: array [Boolean, TPolyFillMode] of TMakeAlphaProcLCD = (
     (MakeAlphaEvenOddLCD, MakeAlphaNonZeroLCD),
     (MakeAlphaEvenOddLCD2, MakeAlphaNonZeroLCD2)
@@ -3688,8 +3690,13 @@ begin
 
   MakeAlpha[Soft, FillMode](Span.Values, PByteArray(@AlphaValues[PADDING]), Count, Color);
 
+  // The last pixel can use values that MakeAlpha hasn't set
+  AlphaValues[PADDING + Count + 4] := 0;
+  AlphaValues[PADDING + Count + 5] := 0;
+  AlphaValues[PADDING + Count + 6] := 0;
+
   // Number of pixels, rounded up
-  Count := (Offset + Count + 2) div 3;
+  Count := (Offset + Count + FilterWidth[Soft] + 2) div 3;
 
   // The soft filter is one value wider to the left
   if (Soft) then
