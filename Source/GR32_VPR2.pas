@@ -401,7 +401,10 @@ begin
   try
 {$ifend}
 
-  FOpacityMap.SetSize(Bitmap.Width + 1, Bitmap.Height);
+  // SetSize clears the whole map, which is slow. DrawBitmap has already cleared
+  // the values used by the previous polygon, so it's only done if the size changes.
+  if (FOpacityMap.Width <> Bitmap.Width + 1) or (FOpacityMap.Height <> Bitmap.Height) then
+    FOpacityMap.SetSize(Bitmap.Width + 1, Bitmap.Height);
 
   // temporary fix for floating point rounding errors
   R := ClipRect;
