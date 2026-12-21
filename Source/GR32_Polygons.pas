@@ -3676,13 +3676,13 @@ begin
 {$ENDIF}
   AlphaValues[0] := 0;
   AlphaValues[1] := 0;
+  AlphaValues[2] := 0;
+  AlphaValues[3] := 0;
+  AlphaValues[4] := 0;
   if (X > 0) then
   begin
     Dec(X);
     Inc(Offset, 3);
-    AlphaValues[2] := 0;
-    AlphaValues[3] := 0;
-    AlphaValues[4] := 0;
   end;
 
   MakeAlpha[FFillMode](Span.Values, PByteArray(@AlphaValues[PADDING]), Count, FColor);
@@ -3724,13 +3724,13 @@ begin
 {$ENDIF}
   AlphaValues[0] := 0;
   AlphaValues[1] := 0;
+  AlphaValues[2] := 0;
+  AlphaValues[3] := 0;
+  AlphaValues[4] := 0;
   if (X > 0) then
   begin
     Dec(X);
     Inc(Offset, 3);
-    AlphaValues[2] := 0;
-    AlphaValues[3] := 0;
-    AlphaValues[4] := 0;
   end;
 
   Dec(Offset, 1);
