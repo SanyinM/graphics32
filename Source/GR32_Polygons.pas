@@ -3429,7 +3429,7 @@ end;
 //------------------------------------------------------------------------------
 constructor TPolygonRenderer32.Create(Bitmap: TCustomBitmap32; Fillmode: TPolyFillMode);
 begin
-  inherited Create;
+  Create; // Virtual; Also calls the constructor of the descendants
   SetBitmap(Bitmap);
   SetFillMode(Fillmode);
 end;
