@@ -871,9 +871,12 @@ begin
         // almost equals k) and, because we've set the rounding mode to rmDown, this negative
         // X value will later be rounded down to -1 in ExtractSingleSpan.
         // This is the cause of issue #272.
-        // The Max(0, ...) below works around this problem.
+        // Clamping X2 to 0 below works around this problem.
+        // Note: Max(0, ...) is slower on x86 due to call overhead.
 
-        X2 := Max(0, X + k);
+        X2 := X + k;
+        if (X2 < 0) then
+          X2 := 0;
         AddSegment(X, 0, X2, 1, ScanLines[Y]);
         X := X2;
 
@@ -895,7 +898,9 @@ begin
       // Whole scanlines (1..0)
       for Y := Y1 - 1 downto Y2 + 1 do
       begin
-        X2 := Max(0, X - k);
+        X2 := X - k;
+        if (X2 < 0) then
+          X2 := 0;
         AddSegment(X, 1, X2, 0, ScanLines[Y]);
         X := X2;
       end;
