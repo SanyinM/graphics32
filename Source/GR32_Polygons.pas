@@ -182,7 +182,13 @@ type
   TPolygonRenderer32VPR = class(TPolygonRenderer32)
   private
     FFillProc: TFillProc;
+    FAlphaBuffer: Pointer;
+    FAlphaBufferSize: Integer;
   protected
+    // Returns a buffer of at least Size bytes. The buffer is kept between calls
+    // and is only reallocated when a larger one is needed. The content is
+    // undefined.
+    function GetAlphaBuffer(Size: Integer): Pointer; {$IFDEF USEINLINING} inline; {$ENDIF}
     procedure UpdateFillProc;
     procedure GetFillProc(var AFillProc: TFillProc); virtual;
     procedure RenderSpan(const Span: TValueSpan; DstY: Integer); virtual;
@@ -190,6 +196,8 @@ type
     function GetRenderSpan: TRenderSpanEvent; virtual;
     property FillProc: TFillProc read FFillProc;
   public
+    destructor Destroy; override;
+
     procedure PolyPolygonFS(const Points: TArrayOfArrayOfFloatPoint;
       const ClipRect: TFloatRect); override;
   end;
@@ -3509,6 +3517,33 @@ end;
 //      TPolygonRenderer32VPR
 //
 //------------------------------------------------------------------------------
+destructor TPolygonRenderer32VPR.Destroy;
+begin
+  FreeMem(FAlphaBuffer);
+
+  inherited;
+end;
+
+//------------------------------------------------------------------------------
+
+function TPolygonRenderer32VPR.GetAlphaBuffer(Size: Integer): Pointer;
+begin
+  if (Size > FAlphaBufferSize) then
+  begin
+    // The old content isn't needed so there's no reason to have ReallocMem copy it
+    FreeMem(FAlphaBuffer);
+    FAlphaBuffer := nil;
+    FAlphaBufferSize := 0;
+
+    GetMem(FAlphaBuffer, Size);
+    FAlphaBufferSize := Size;
+  end;
+
+  Result := FAlphaBuffer;
+end;
+
+//------------------------------------------------------------------------------
+
 {$IFDEF USESTACKALLOC}
 {$W+}
 {$ENDIF}
@@ -3521,14 +3556,12 @@ begin
 {$IFDEF USESTACKALLOC}
   AlphaValues := StackAlloc(Count * SizeOf(TColor32));
 {$ELSE}
-  GetMem(AlphaValues, Count * SizeOf(TColor32));
+  AlphaValues := GetAlphaBuffer(Count * SizeOf(TColor32));
 {$ENDIF}
   FFillProc(Span.Values, AlphaValues, Count, FColor);
   FFiller.FillLine(@Bitmap.ScanLine[DstY][Span.LowX], Span.LowX, DstY, Count, PColor32(AlphaValues), Bitmap.CombineMode);
 {$IFDEF USESTACKALLOC}
   StackFree(AlphaValues);
-{$ELSE}
-  FreeMem(AlphaValues);
 {$ENDIF}
 end;
 {$IFDEF USESTACKALLOC}
@@ -3595,7 +3628,7 @@ begin
 {$IFDEF USESTACKALLOC}
   AlphaValues := StackAlloc(Count * SizeOf(TColor32));
 {$ELSE}
-  GetMem(AlphaValues, Count * SizeOf(TColor32));
+  AlphaValues := GetAlphaBuffer(Count * SizeOf(TColor32));
 {$ENDIF}
   FFillProc(Span.Values, AlphaValues, Count, FColor);
   if Bitmap.CombineMode = cmMerge then
@@ -3604,8 +3637,6 @@ begin
     BlendLine(@AlphaValues[0], @Bitmap.ScanLine[DstY][Span.LowX], Count);
 {$IFDEF USESTACKALLOC}
   StackFree(AlphaValues);
-{$ELSE}
-  FreeMem(AlphaValues);
 {$ENDIF}
 end;
 {$W-}
@@ -3764,15 +3795,13 @@ begin
 {$IFDEF USESTACKALLOC}
   Weights := StackAlloc(Count + LCDWeightPadding);
 {$ELSE}
-  GetMem(Weights, Count + LCDWeightPadding);
+  Weights := GetAlphaBuffer(Count + LCDWeightPadding);
 {$ENDIF}
 
   RenderSpanLCD(Span, PColor32Array(Bitmap.ScanLine[DstY]), Weights, FColor, FFillMode, False, FClipLeft, FClipRight);
 
 {$IFDEF USESTACKALLOC}
   StackFree(Weights);
-{$ELSE}
-  FreeMem(Weights);
 {$ENDIF}
 end;
 {$W-}
@@ -3793,15 +3822,13 @@ begin
 {$IFDEF USESTACKALLOC}
   Weights := StackAlloc(Count + LCDWeightPadding);
 {$ELSE}
-  GetMem(Weights, Count + LCDWeightPadding);
+  Weights := GetAlphaBuffer(Count + LCDWeightPadding);
 {$ENDIF}
 
   RenderSpanLCD(Span, PColor32Array(Bitmap.ScanLine[DstY]), Weights, FColor, FFillMode, True, FClipLeft, FClipRight);
 
 {$IFDEF USESTACKALLOC}
   StackFree(Weights);
-{$ELSE}
-  FreeMem(Weights);
 {$ENDIF}
 end;
 {$W-}
