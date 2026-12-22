@@ -138,6 +138,7 @@
         </DelphiCompile>
         <DCCReference Include="TestPolygonIssues.pas"/>
         <DCCReference Include="TestCanvas32.pas"/>
+        <DCCReference Include="TestPolygonsMT.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>
         </BuildConfiguration>

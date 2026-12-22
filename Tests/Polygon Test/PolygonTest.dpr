@@ -26,7 +26,8 @@ uses
   DUnitTestRunner,
   Forms,
   TestPolygonIssues in 'TestPolygonIssues.pas',
-  TestCanvas32 in 'TestCanvas32.pas';
+  TestCanvas32 in 'TestCanvas32.pas',
+  TestPolygonsMT in 'TestPolygonsMT.pas';
 
 {$R *.RES}
 
