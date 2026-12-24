@@ -199,8 +199,19 @@ const
 // performance.
 //
 //------------------------------------------------------------------------------
+const
+  GammaEncodeMax = 16383; // Size of the linear RGB -> color table - 1
+
 {$ifdef IIR_BLUR_DIV_LUT}
 type
+  // Tables used by GammaBlur32
+  PGammaBlurLUT = ^TGammaBlurLUT;
+  TGammaBlurLUT = record
+    Decode: array[byte] of TFloat;                      // Color -> Linear RGB, [0..1]
+    Alpha: array[byte] of TFloat;                       // Byte -> Float, [0..255]
+    Encode: array[0..GammaEncodeMax] of byte;           // Linear RGB * GammaEncodeMax -> Color
+  end;
+
   PPremultiplyLUT = ^TPremultiplyLUT;
 
   TPremultiplyLUT = record
@@ -220,6 +231,7 @@ type
   public
     Mul255Div: array[byte, byte] of byte;
     MulDiv255: array[byte, byte] of TFloat;
+    GammaBlurLUT: TGammaBlurLUT; // Only initialized in GammaPremultiplyLUT
   public class var
   public
     class function PremultiplyLUT: PPremultiplyLUT; static;
@@ -345,6 +357,9 @@ begin
     end else
       ColorLinear := Power(ColorLinear, FGamma);
 
+    GammaBlurLUT.Decode[ColorValue] := ColorLinear;
+    GammaBlurLUT.Alpha[ColorValue] := ColorValue;
+
     // ColorValue: Color, AlphaValue: Alpha
     for AlphaValue := 1 to 255 do
     begin
@@ -367,6 +382,22 @@ begin
 
       Mul255Div[ColorValue, AlphaValue] := Clamp(Round(ColorRGB * 255));
     end;
+  end;
+
+  for ColorValue := 0 to GammaEncodeMax do
+  begin
+    // Linear RGB -> sRGB / 255
+    n := ColorValue / GammaEncodeMax;
+    if (FsRGB) then
+    begin
+      if (n >= 0.0031308) then
+        ColorRGB := 1.055 * Power(n, 1 / 2.4) - 0.055
+      else
+        ColorRGB := n * 12.92;
+    end else
+      ColorRGB := Power(n, FGammaInv);
+
+    GammaBlurLUT.Encode[ColorValue] := Clamp(Round(ColorRGB * 255));
   end;
 end;
 
@@ -1535,14 +1566,1582 @@ end;
 
 //------------------------------------------------------------------------------
 //
+//      Recursive Gaussian Blur, four channels at once
+//
+//------------------------------------------------------------------------------
+const
+  BlurStripWidth = 8;                   // Number of columns to process at a time in the vertical pass
+  BlurFixedScale = 64;                  // 16-bit fixed point = value * 64
+
+type
+  TQuadInteger = array[0..3] of Integer;
+
+  // Note: Must be aligned to 16 bytes
+  PBlurParams32 = ^TBlurParams32;
+  TBlurParams32 = record
+    v1, v2, v3: TQuadFloat;     // Cached output values
+    B0, B1, B2, B3: TQuadFloat; // Filter coefficients; B[0..3]
+    B0Div255: TQuadFloat;       // B0 / 255
+    B0DivFixed: TQuadFloat;     // B0 / BlurFixedScale
+    FixedScale: TQuadFloat;
+    Float255: TQuadFloat;
+    Half: TQuadFloat;
+    One: TQuadFloat;
+    EncodeScale: TQuadFloat;    // GammaEncodeMax for the colors, 255 for alpha
+    Int255: TQuadInteger;
+    LUT: Pointer;               // PGammaBlurLUT. Only used for gamma correction
+    Pixels: Pointer;            // Forward: Source, Backward: Destination
+    Row: Pointer;               // Forward: Destination, Backward: Source
+    Count: NativeInt;
+    OutputStep: NativeInt;      // Distance, in bytes, between the destination pixels of the last pass
+  end;
+
+  TIIR_BlurPass32Proc = procedure(Params: PBlurParams32);
+
+var
+  IIR_BlurForwardHorizontal32: TIIR_BlurPass32Proc = nil;
+  IIR_BlurBackwardHorizontal32: TIIR_BlurPass32Proc = nil;
+  IIR_BlurForwardVertical32: TIIR_BlurPass32Proc = nil;
+  IIR_BlurBackwardOutput32: TIIR_BlurPass32Proc = nil;
+{$ifdef IIR_BLUR_DIV_LUT}
+  IIR_GammaBlurForwardHorizontal32: TIIR_BlurPass32Proc = nil;
+  IIR_GammaBlurBackwardOutput32: TIIR_BlurPass32Proc = nil;
+{$endif IIR_BLUR_DIV_LUT}
+
+
+//------------------------------------------------------------------------------
+// Low-level, Pascal implementations
+//------------------------------------------------------------------------------
+// The forward functions load the pixels into Row and then filter Row in-place.
+// The backward functions filter Row in-place and then save the pixels.
+//------------------------------------------------------------------------------
+type
+  PSmallIntArray = ^TSmallIntArray;
+  TSmallIntArray = array[0..3] of SmallInt;
+
+  PQuadFloatRow = ^TQuadFloatRow;
+  TQuadFloatRow = array[-3..MaxInt div SizeOf(TQuadFloat) - 4] of TQuadFloat;
+
+const
+  BlurDenormalBias: TFloat = 1E-15;     // Added to the input to avoid denormals. These make the filter several times slower
+
+var
+  ByteDiv255: array[byte] of TFloat;    // ByteDiv255[a] = a / 255
+
+// Causal filter (forward), [1] Equation (9a), of a row or column. Filters all four channels.
+procedure BlurFilterRowForward32_Pas(Params: PBlurParams32);
+var
+  Row: PQuadFloatRow;
+  p: PQuadFloatRow;
+  B0, B1, B2, B3: TFloat;
+  v0, v1, v2, v3: TFloat; // One value per channel
+  i: integer;
+begin
+  Row := Params.Row;
+  Dec(PByte(Row), 3 * SizeOf(TQuadFloat)); // The array starts at -3
+
+  // The previous values are read back from Row so there is no need to shift the cached output values around.
+  // v[1] is kept in local variables since we need it right away.
+  Row[-1] := Params.v1;
+  Row[-2] := Params.v2;
+  Row[-3] := Params.v3;
+
+  B0 := Params.B0[0];
+  B1 := Params.B1[0];
+  B2 := Params.B2[0];
+  B3 := Params.B3[0];
+
+  v0 := Params.v1[0];
+  v1 := Params.v1[1];
+  v2 := Params.v1[2];
+  v3 := Params.v1[3];
+
+  // Forward pass
+  // [1] Equation (9a)
+  // See BlurFilterForward_Pas
+  p := Row;
+  for i := 0 to Params.Count-1 do
+  begin
+    v0 := p[0][0] * B0 + p[-3][0] * B3 + p[-2][0] * B2 + v0 * B1;
+    v1 := p[0][1] * B0 + p[-3][1] * B3 + p[-2][1] * B2 + v1 * B1;
+    v2 := p[0][2] * B0 + p[-3][2] * B3 + p[-2][2] * B2 + v2 * B1;
+    v3 := p[0][3] * B0 + p[-3][3] * B3 + p[-2][3] * B2 + v3 * B1;
+    p[0][0] := v0;
+    p[0][1] := v1;
+    p[0][2] := v2;
+    p[0][3] := v3;
+    Inc(PByte(p), SizeOf(TQuadFloat));
+  end;
+
+  // Update v1, v2, v3 for backward filter
+  Params.v1 := Row[Params.Count-1];
+  Params.v2 := Row[Params.Count-2];
+  Params.v3 := Row[Params.Count-3];
+end;
+
+//------------------------------------------------------------------------------
+
+// Anti-causal filter (backward), [1] Equation (9b), of a row or column. Filters all four channels.
+// On entry, Row points to the second last pixel; The last one has already been calculated by the edge correction.
+// Returns a pointer to the first pixel.
+function BlurFilterRowBackward32_Pas(Params: PBlurParams32): PQuadFloat;
+var
+  p: PQuadFloatRow;
+  B0, B1, B2, B3: TFloat;
+  v0, v1, v2, v3: TFloat; // One value per channel
+  i: integer;
+begin
+  p := Params.Row;
+  Dec(PByte(p), 3 * SizeOf(TQuadFloat));
+
+  p[1] := Params.v1;
+  p[2] := Params.v2;
+  p[3] := Params.v3;
+
+  B0 := Params.B0[0];
+  B1 := Params.B1[0];
+  B2 := Params.B2[0];
+  B3 := Params.B3[0];
+
+  v0 := Params.v1[0];
+  v1 := Params.v1[1];
+  v2 := Params.v1[2];
+  v3 := Params.v1[3];
+
+  // Backward pass
+  // [1] Equation (9b)
+  // See BlurFilterBackward_Pas
+  for i := 1 to Params.Count-1 do
+  begin
+    v0 := p[0][0] * B0 + p[3][0] * B3 + p[2][0] * B2 + v0 * B1;
+    v1 := p[0][1] * B0 + p[3][1] * B3 + p[2][1] * B2 + v1 * B1;
+    v2 := p[0][2] * B0 + p[3][2] * B3 + p[2][2] * B2 + v2 * B1;
+    v3 := p[0][3] * B0 + p[3][3] * B3 + p[2][3] * B2 + v3 * B1;
+    p[0][0] := v0;
+    p[0][1] := v1;
+    p[0][2] := v2;
+    p[0][3] := v3;
+    Dec(PByte(p), SizeOf(TQuadFloat));
+  end;
+
+  Result := @p[1];
+end;
+
+//------------------------------------------------------------------------------
+
+// Horizontal pass, causal filter (forward)
+procedure BlurForwardHorizontal32_Pas(Params: PBlurParams32);
+var
+  Pixel: PColor32Entry;
+  p: PQuadFloat;
+  Alpha: TFloat;
+  i: integer;
+begin
+  Pixel := Params.Pixels;
+  p := Params.Row;
+  for i := 0 to Params.Count-1 do
+  begin
+    // Premultiply: ColorPremult := Color * Alpha / 255
+    Alpha := ByteDiv255[Pixel.A] * 255;
+    p[0] := ByteDiv255[Pixel.Planes[0]] * Alpha + BlurDenormalBias;
+    p[1] := ByteDiv255[Pixel.Planes[1]] * Alpha + BlurDenormalBias;
+    p[2] := ByteDiv255[Pixel.Planes[2]] * Alpha + BlurDenormalBias;
+    p[3] := Alpha + BlurDenormalBias;
+    Inc(Pixel);
+    Inc(p);
+  end;
+
+  BlurFilterRowForward32_Pas(Params);
+end;
+
+//------------------------------------------------------------------------------
+
+// Horizontal pass, anti-causal filter (backward)
+procedure BlurBackwardHorizontal32_Pas(Params: PBlurParams32);
+var
+  Dest: PSmallInt;
+  p: PQuadFloat;
+  i: integer;
+begin
+  p := BlurFilterRowBackward32_Pas(Params);
+
+  Dest := Params.Pixels;
+  Dec(Dest, (Params.Count-1) * 4);
+  for i := 0 to Params.Count-1 do
+  begin
+    PSmallIntArray(Dest)[0] := Round(p[0] * BlurFixedScale);
+    PSmallIntArray(Dest)[1] := Round(p[1] * BlurFixedScale);
+    PSmallIntArray(Dest)[2] := Round(p[2] * BlurFixedScale);
+    PSmallIntArray(Dest)[3] := Round(p[3] * BlurFixedScale);
+    Inc(Dest, 4);
+    Inc(p);
+  end;
+end;
+
+//------------------------------------------------------------------------------
+
+// Vertical pass, causal filter (forward)
+procedure BlurForwardVertical32_Pas(Params: PBlurParams32);
+const
+  Scale: TFloat = 1 / BlurFixedScale;
+var
+  Source: PSmallInt;
+  p: PQuadFloat;
+  i: integer;
+begin
+  Source := Params.Pixels;
+  p := Params.Row;
+  for i := 0 to Params.Count-1 do
+  begin
+    p[0] := PSmallIntArray(Source)[0] * Scale + BlurDenormalBias;
+    p[1] := PSmallIntArray(Source)[1] * Scale + BlurDenormalBias;
+    p[2] := PSmallIntArray(Source)[2] * Scale + BlurDenormalBias;
+    p[3] := PSmallIntArray(Source)[3] * Scale + BlurDenormalBias;
+    Inc(Source, BlurStripWidth * 4);
+    Inc(p);
+  end;
+
+  BlurFilterRowForward32_Pas(Params);
+end;
+
+//------------------------------------------------------------------------------
+
+// Vertical pass, anti-causal filter (backward)
+// Also used for the horizontal pass if there is no vertical pass.
+procedure BlurBackwardOutput32_Pas(Params: PBlurParams32);
+var
+  Pixel: PColor32Entry;
+  p: PQuadFloat;
+  Alpha, Scale: TFloat;
+  i: integer;
+begin
+  p := BlurFilterRowBackward32_Pas(Params);
+
+  Pixel := Params.Pixels;
+  Dec(PByte(Pixel), (Params.Count-1) * Params.OutputStep);
+  for i := 0 to Params.Count-1 do
+  begin
+    // Unpremultiply: Color := ColorPremult * 255 / Alpha
+    Alpha := p[3];
+    if (Alpha > 0.5) then
+    begin
+      Scale := 255 / Alpha;
+      Pixel.Planes[0] := Clamp(Round(p[0] * Scale));
+      Pixel.Planes[1] := Clamp(Round(p[1] * Scale));
+      Pixel.Planes[2] := Clamp(Round(p[2] * Scale));
+      Pixel.Planes[3] := Clamp(Round(Alpha));
+    end else
+      Pixel.ARGB := 0;
+    Inc(PByte(Pixel), Params.OutputStep);
+    Inc(p);
+  end;
+end;
+
+//------------------------------------------------------------------------------
+
+{$ifdef IIR_BLUR_DIV_LUT}
+// Horizontal pass, causal filter (forward), with gamma correction
+procedure GammaBlurForwardHorizontal32_Pas(Params: PBlurParams32);
+var
+  Pixel: PColor32Entry;
+  p: PQuadFloat;
+  LUT: PGammaBlurLUT;
+  Alpha: TFloat;
+  i: integer;
+begin
+  LUT := Params.LUT;
+  Pixel := Params.Pixels;
+  p := Params.Row;
+  for i := 0 to Params.Count-1 do
+  begin
+    // Important:
+    // 1) First convert to linear color space.
+    // 2) Then alpha premultiply.
+    Alpha := LUT.Alpha[Pixel.A];
+    p[0] := LUT.Decode[Pixel.Planes[0]] * Alpha + BlurDenormalBias;
+    p[1] := LUT.Decode[Pixel.Planes[1]] * Alpha + BlurDenormalBias;
+    p[2] := LUT.Decode[Pixel.Planes[2]] * Alpha + BlurDenormalBias;
+    p[3] := Alpha + BlurDenormalBias;
+    Inc(Pixel);
+    Inc(p);
+  end;
+
+  BlurFilterRowForward32_Pas(Params);
+end;
+
+//------------------------------------------------------------------------------
+
+// Vertical pass, anti-causal filter (backward), with gamma correction
+procedure GammaBlurBackwardOutput32_Pas(Params: PBlurParams32);
+var
+  Pixel: PColor32Entry;
+  p: PQuadFloat;
+  LUT: PGammaBlurLUT;
+  Alpha, Scale: TFloat;
+  i: integer;
+begin
+  p := BlurFilterRowBackward32_Pas(Params);
+
+  LUT := Params.LUT;
+  Pixel := Params.Pixels;
+  Dec(PByte(Pixel), (Params.Count-1) * Params.OutputStep);
+  for i := 0 to Params.Count-1 do
+  begin
+    // Important:
+    // 1) First alpha unpremultiply.
+    // 2) Then convert to gamma/sRGB color space.
+    Alpha := p[3];
+    if (Alpha > 0.5) then
+    begin
+      Scale := GammaEncodeMax / Alpha;
+      Pixel.Planes[0] := LUT.Encode[Constrain(Round(p[0] * Scale), 0, GammaEncodeMax)];
+      Pixel.Planes[1] := LUT.Encode[Constrain(Round(p[1] * Scale), 0, GammaEncodeMax)];
+      Pixel.Planes[2] := LUT.Encode[Constrain(Round(p[2] * Scale), 0, GammaEncodeMax)];
+      Pixel.Planes[3] := Clamp(Round(Alpha));
+    end else
+    begin
+      Pixel.Planes[0] := LUT.Encode[0];
+      Pixel.Planes[1] := LUT.Encode[0];
+      Pixel.Planes[2] := LUT.Encode[0];
+      Pixel.Planes[3] := 0;
+    end;
+    Inc(PByte(Pixel), Params.OutputStep);
+    Inc(p);
+  end;
+end;
+{$endif IIR_BLUR_DIV_LUT}
+
+{$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2)) and defined(IIR_BLUR_SIMD)}
+//------------------------------------------------------------------------------
+// Low-level, SIMD implementations
+//------------------------------------------------------------------------------
+
+//------------------------------------------------------------------------------
+// Horizontal pass, causal filter (forward)
+//------------------------------------------------------------------------------
+procedure BlurForwardHorizontal32_SSE41(Params: PBlurParams32); {$if defined(TARGET_x86) and defined(FPC)}assembler; nostackframe;{$ifend}
+  // Parameters (x86):
+  //   EAX <- Params
+  //   Preserves: EBX
+  //
+  // Parameters (x64):
+  //   RCX <- Params
+  //   Preserves: XMM6, XMM7
+  //
+  // SSE register usage:
+  //   XMM1: v1
+  //   XMM2: v2
+  //   XMM3: v3
+  //   XMM5: B1 | B1 | B1 | B1
+  //   XMM6: B2 | B2 | B2 | B2
+  //   XMM7: B3 | B3 | B3 | B3
+  //   XMM0, XMM4: misc use
+{$if defined(TARGET_x64) and defined(FPC)}begin{$ifend}
+asm
+{$if defined(TARGET_x86)}
+  PUSH          EBX
+
+  MOVAPS        XMM1, DQWORD PTR [EAX].TBlurParams32.v1
+  MOVAPS        XMM2, DQWORD PTR [EAX].TBlurParams32.v2
+  MOVAPS        XMM3, DQWORD PTR [EAX].TBlurParams32.v3
+  MOVAPS        XMM5, DQWORD PTR [EAX].TBlurParams32.B1
+  MOVAPS        XMM6, DQWORD PTR [EAX].TBlurParams32.B2
+  MOVAPS        XMM7, DQWORD PTR [EAX].TBlurParams32.B3
+  MOV           EBX, [EAX].TBlurParams32.Pixels
+  MOV           EDX, [EAX].TBlurParams32.Row
+  MOV           ECX, [EAX].TBlurParams32.Count
+
+@LOOP:
+  // Premultiply: ColorPremult := Color * Alpha
+  // The division by 255 is included in B0Div255. Note that the product fits in 16 bits.
+  PMOVZXBD      XMM0, DWORD PTR [EBX]                   // XMM0 <- A | R | G | B
+  PSHUFD        XMM4, XMM0, $FF                         // XMM4 <- A | A | A | A
+  PBLENDW       XMM4, DQWORD PTR [EAX].TBlurParams32.Int255, $C0 // XMM4 <- 255 | A | A | A
+  PMULLW        XMM0, XMM4
+  CVTDQ2PS      XMM0, XMM0
+
+  (*
+  **   v0 := (x * B0) + (v3 * B3) + (v2 * B2) + (v1 * B1);
+  **
+  ** v1 has only just been calculated, so it's added last in order to not have to wait for it.
+  *)
+  MULPS         XMM0, DQWORD PTR [EAX].TBlurParams32.B0Div255
+  MULPS         XMM3, XMM7                              // XMM3 <- v3 * B3
+  ADDPS         XMM0, XMM3
+  MOVAPS        XMM3, XMM2                              // v3 := v2
+  MULPS         XMM2, XMM6                              // XMM2 <- v2 * B2
+  ADDPS         XMM0, XMM2
+  MOVAPS        XMM2, XMM1                              // v2 := v1
+  MULPS         XMM1, XMM5                              // XMM1 <- v1 * B1
+  ADDPS         XMM1, XMM0                              // v1 := v0
+
+  MOVAPS        DQWORD PTR [EDX], XMM1
+
+  // Loop to next pixel
+  ADD           EBX, 4
+  ADD           EDX, 16
+  DEC           ECX
+  JNZ           @LOOP
+
+  // Update v1, v2, v3 for backward filter
+  MOVAPS        DQWORD PTR [EAX].TBlurParams32.v1, XMM1
+  MOVAPS        DQWORD PTR [EAX].TBlurParams32.v2, XMM2
+  MOVAPS        DQWORD PTR [EAX].TBlurParams32.v3, XMM3
+
+  POP           EBX
+{$elseif defined(TARGET_x64)}
+{$IFNDEF FPC}
+  .SAVENV XMM6
+  .SAVENV XMM7
+{$ENDIF}
+
+  MOVAPS        XMM1, DQWORD PTR [RCX].TBlurParams32.v1
+  MOVAPS        XMM2, DQWORD PTR [RCX].TBlurParams32.v2
+  MOVAPS        XMM3, DQWORD PTR [RCX].TBlurParams32.v3
+  MOVAPS        XMM5, DQWORD PTR [RCX].TBlurParams32.B1
+  MOVAPS        XMM6, DQWORD PTR [RCX].TBlurParams32.B2
+  MOVAPS        XMM7, DQWORD PTR [RCX].TBlurParams32.B3
+  MOV           RAX, [RCX].TBlurParams32.Pixels
+  MOV           RDX, [RCX].TBlurParams32.Row
+  MOV           R8, [RCX].TBlurParams32.Count
+
+@LOOP:
+  // Premultiply: ColorPremult := Color * Alpha
+  // The division by 255 is included in B0Div255. Note that the product fits in 16 bits.
+  PMOVZXBD      XMM0, DWORD PTR [RAX]                   // XMM0 <- A | R | G | B
+  PSHUFD        XMM4, XMM0, $FF                         // XMM4 <- A | A | A | A
+  PBLENDW       XMM4, DQWORD PTR [RCX].TBlurParams32.Int255, $C0 // XMM4 <- 255 | A | A | A
+  PMULLW        XMM0, XMM4
+  CVTDQ2PS      XMM0, XMM0
+
+  (*
+  **   v0 := (x * B0) + (v3 * B3) + (v2 * B2) + (v1 * B1);
+  **
+  ** v1 has only just been calculated, so it's added last in order to not have to wait for it.
+  *)
+  MULPS         XMM0, DQWORD PTR [RCX].TBlurParams32.B0Div255
+  MULPS         XMM3, XMM7                              // XMM3 <- v3 * B3
+  ADDPS         XMM0, XMM3
+  MOVAPS        XMM3, XMM2                              // v3 := v2
+  MULPS         XMM2, XMM6                              // XMM2 <- v2 * B2
+  ADDPS         XMM0, XMM2
+  MOVAPS        XMM2, XMM1                              // v2 := v1
+  MULPS         XMM1, XMM5                              // XMM1 <- v1 * B1
+  ADDPS         XMM1, XMM0                              // v1 := v0
+
+  MOVAPS        DQWORD PTR [RDX], XMM1
+
+  // Loop to next pixel
+  ADD           RAX, 4
+  ADD           RDX, 16
+  DEC           R8
+  JNZ           @LOOP
+
+  // Update v1, v2, v3 for backward filter
+  MOVAPS        DQWORD PTR [RCX].TBlurParams32.v1, XMM1
+  MOVAPS        DQWORD PTR [RCX].TBlurParams32.v2, XMM2
+  MOVAPS        DQWORD PTR [RCX].TBlurParams32.v3, XMM3
+{$else}
+{$message fatal 'Unsupported target'}
+{$ifend}
+{$if defined(TARGET_x64) and defined(FPC)}
+end['RAX', 'RDX', 'R8', 'XMM0', 'XMM1', 'XMM2', 'XMM3', 'XMM4', 'XMM5', 'XMM6', 'XMM7'];
+{$ifend}
+end;
+
+//------------------------------------------------------------------------------
+// Horizontal pass, anti-causal filter (backward)
+// Note: The last pixel has already been calculated by the edge correction, so we save first and then filter.
+//------------------------------------------------------------------------------
+procedure BlurBackwardHorizontal32_SSE41(Params: PBlurParams32); {$if defined(TARGET_x86) and defined(FPC)}assembler; nostackframe;{$ifend}
+  // Parameters (x86):
+  //   EAX <- Params
+  //   Preserves: EBX
+  //
+  // Parameters (x64):
+  //   RCX <- Params
+  //   Preserves: XMM6, XMM7
+  //
+  // SSE register usage:
+  //   XMM1: v1
+  //   XMM2: v2
+  //   XMM3: v3
+  //   XMM5: B1 | B1 | B1 | B1
+  //   XMM6: B2 | B2 | B2 | B2
+  //   XMM7: B3 | B3 | B3 | B3
+  //   XMM0, XMM4: misc use
+{$if defined(TARGET_x64) and defined(FPC)}begin{$ifend}
+asm
+{$if defined(TARGET_x86)}
+  PUSH          EBX
+
+  MOVAPS        XMM1, DQWORD PTR [EAX].TBlurParams32.v1
+  MOVAPS        XMM2, DQWORD PTR [EAX].TBlurParams32.v2
+  MOVAPS        XMM3, DQWORD PTR [EAX].TBlurParams32.v3
+  MOVAPS        XMM5, DQWORD PTR [EAX].TBlurParams32.B1
+  MOVAPS        XMM6, DQWORD PTR [EAX].TBlurParams32.B2
+  MOVAPS        XMM7, DQWORD PTR [EAX].TBlurParams32.B3
+  MOV           EBX, [EAX].TBlurParams32.Pixels
+  MOV           EDX, [EAX].TBlurParams32.Row
+  MOV           ECX, [EAX].TBlurParams32.Count
+
+@LOOP:
+  // Save v1 as 16-bit fixed point
+  MOVAPS        XMM0, XMM1
+  MULPS         XMM0, DQWORD PTR [EAX].TBlurParams32.FixedScale
+  CVTPS2DQ      XMM0, XMM0
+  PACKSSDW      XMM0, XMM0
+  MOVQ          QWORD PTR [EBX], XMM0
+
+  MOVAPS        XMM0, DQWORD PTR [EDX]                  // XMM0 <- x
+
+  (*
+  **   v0 := (x * B0) + (v3 * B3) + (v2 * B2) + (v1 * B1);
+  **
+  ** v1 has only just been calculated, so it's added last in order to not have to wait for it.
+  *)
+  MULPS         XMM0, DQWORD PTR [EAX].TBlurParams32.B0
+  MULPS         XMM3, XMM7                              // XMM3 <- v3 * B3
+  ADDPS         XMM0, XMM3
+  MOVAPS        XMM3, XMM2                              // v3 := v2
+  MULPS         XMM2, XMM6                              // XMM2 <- v2 * B2
+  ADDPS         XMM0, XMM2
+  MOVAPS        XMM2, XMM1                              // v2 := v1
+  MULPS         XMM1, XMM5                              // XMM1 <- v1 * B1
+  ADDPS         XMM1, XMM0                              // v1 := v0
+
+  // Loop to next (previous actually) pixel
+  SUB           EBX, 8
+  SUB           EDX, 16
+  DEC           ECX
+  JNZ           @LOOP
+
+  POP           EBX
+{$elseif defined(TARGET_x64)}
+{$IFNDEF FPC}
+  .SAVENV XMM6
+  .SAVENV XMM7
+{$ENDIF}
+
+  MOVAPS        XMM1, DQWORD PTR [RCX].TBlurParams32.v1
+  MOVAPS        XMM2, DQWORD PTR [RCX].TBlurParams32.v2
+  MOVAPS        XMM3, DQWORD PTR [RCX].TBlurParams32.v3
+  MOVAPS        XMM5, DQWORD PTR [RCX].TBlurParams32.B1
+  MOVAPS        XMM6, DQWORD PTR [RCX].TBlurParams32.B2
+  MOVAPS        XMM7, DQWORD PTR [RCX].TBlurParams32.B3
+  MOV           RAX, [RCX].TBlurParams32.Pixels
+  MOV           RDX, [RCX].TBlurParams32.Row
+  MOV           R8, [RCX].TBlurParams32.Count
+
+@LOOP:
+  // Save v1 as 16-bit fixed point
+  MOVAPS        XMM0, XMM1
+  MULPS         XMM0, DQWORD PTR [RCX].TBlurParams32.FixedScale
+  CVTPS2DQ      XMM0, XMM0
+  PACKSSDW      XMM0, XMM0
+  MOVQ          QWORD PTR [RAX], XMM0
+
+  MOVAPS        XMM0, DQWORD PTR [RDX]                  // XMM0 <- x
+
+  (*
+  **   v0 := (x * B0) + (v3 * B3) + (v2 * B2) + (v1 * B1);
+  **
+  ** v1 has only just been calculated, so it's added last in order to not have to wait for it.
+  *)
+  MULPS         XMM0, DQWORD PTR [RCX].TBlurParams32.B0
+  MULPS         XMM3, XMM7                              // XMM3 <- v3 * B3
+  ADDPS         XMM0, XMM3
+  MOVAPS        XMM3, XMM2                              // v3 := v2
+  MULPS         XMM2, XMM6                              // XMM2 <- v2 * B2
+  ADDPS         XMM0, XMM2
+  MOVAPS        XMM2, XMM1                              // v2 := v1
+  MULPS         XMM1, XMM5                              // XMM1 <- v1 * B1
+  ADDPS         XMM1, XMM0                              // v1 := v0
+
+  // Loop to next (previous actually) pixel
+  SUB           RAX, 8
+  SUB           RDX, 16
+  DEC           R8
+  JNZ           @LOOP
+{$else}
+{$message fatal 'Unsupported target'}
+{$ifend}
+{$if defined(TARGET_x64) and defined(FPC)}
+end['RAX', 'RDX', 'R8', 'XMM0', 'XMM1', 'XMM2', 'XMM3', 'XMM4', 'XMM5', 'XMM6', 'XMM7'];
+{$ifend}
+end;
+
+//------------------------------------------------------------------------------
+// Vertical pass, causal filter (forward)
+//------------------------------------------------------------------------------
+procedure BlurForwardVertical32_SSE41(Params: PBlurParams32); {$if defined(TARGET_x86) and defined(FPC)}assembler; nostackframe;{$ifend}
+  // Parameters (x86):
+  //   EAX <- Params
+  //   Preserves: EBX
+  //
+  // Parameters (x64):
+  //   RCX <- Params
+  //   Preserves: XMM6, XMM7
+  //
+  // SSE register usage:
+  //   XMM1: v1
+  //   XMM2: v2
+  //   XMM3: v3
+  //   XMM5: B1 | B1 | B1 | B1
+  //   XMM6: B2 | B2 | B2 | B2
+  //   XMM7: B3 | B3 | B3 | B3
+  //   XMM0, XMM4: misc use
+{$if defined(TARGET_x64) and defined(FPC)}begin{$ifend}
+asm
+{$if defined(TARGET_x86)}
+  PUSH          EBX
+
+  MOVAPS        XMM1, DQWORD PTR [EAX].TBlurParams32.v1
+  MOVAPS        XMM2, DQWORD PTR [EAX].TBlurParams32.v2
+  MOVAPS        XMM3, DQWORD PTR [EAX].TBlurParams32.v3
+  MOVAPS        XMM5, DQWORD PTR [EAX].TBlurParams32.B1
+  MOVAPS        XMM6, DQWORD PTR [EAX].TBlurParams32.B2
+  MOVAPS        XMM7, DQWORD PTR [EAX].TBlurParams32.B3
+  MOV           EBX, [EAX].TBlurParams32.Pixels
+  MOV           EDX, [EAX].TBlurParams32.Row
+  MOV           ECX, [EAX].TBlurParams32.Count
+
+@LOOP:
+  // Load 16-bit fixed point
+  PMOVSXWD      XMM0, QWORD PTR [EBX]
+  CVTDQ2PS      XMM0, XMM0
+
+  (*
+  **   v0 := (x * B0) + (v3 * B3) + (v2 * B2) + (v1 * B1);
+  **
+  ** v1 has only just been calculated, so it's added last in order to not have to wait for it.
+  *)
+  MULPS         XMM0, DQWORD PTR [EAX].TBlurParams32.B0DivFixed
+  MULPS         XMM3, XMM7                              // XMM3 <- v3 * B3
+  ADDPS         XMM0, XMM3
+  MOVAPS        XMM3, XMM2                              // v3 := v2
+  MULPS         XMM2, XMM6                              // XMM2 <- v2 * B2
+  ADDPS         XMM0, XMM2
+  MOVAPS        XMM2, XMM1                              // v2 := v1
+  MULPS         XMM1, XMM5                              // XMM1 <- v1 * B1
+  ADDPS         XMM1, XMM0                              // v1 := v0
+
+  MOVAPS        DQWORD PTR [EDX], XMM1
+
+  // Loop to next pixel
+  ADD           EBX, BlurStripWidth*8
+  ADD           EDX, 16
+  DEC           ECX
+  JNZ           @LOOP
+
+  // Update v1, v2, v3 for backward filter
+  MOVAPS        DQWORD PTR [EAX].TBlurParams32.v1, XMM1
+  MOVAPS        DQWORD PTR [EAX].TBlurParams32.v2, XMM2
+  MOVAPS        DQWORD PTR [EAX].TBlurParams32.v3, XMM3
+
+  POP           EBX
+{$elseif defined(TARGET_x64)}
+{$IFNDEF FPC}
+  .SAVENV XMM6
+  .SAVENV XMM7
+{$ENDIF}
+
+  MOVAPS        XMM1, DQWORD PTR [RCX].TBlurParams32.v1
+  MOVAPS        XMM2, DQWORD PTR [RCX].TBlurParams32.v2
+  MOVAPS        XMM3, DQWORD PTR [RCX].TBlurParams32.v3
+  MOVAPS        XMM5, DQWORD PTR [RCX].TBlurParams32.B1
+  MOVAPS        XMM6, DQWORD PTR [RCX].TBlurParams32.B2
+  MOVAPS        XMM7, DQWORD PTR [RCX].TBlurParams32.B3
+  MOV           RAX, [RCX].TBlurParams32.Pixels
+  MOV           RDX, [RCX].TBlurParams32.Row
+  MOV           R8, [RCX].TBlurParams32.Count
+
+@LOOP:
+  // Load 16-bit fixed point
+  PMOVSXWD      XMM0, QWORD PTR [RAX]
+  CVTDQ2PS      XMM0, XMM0
+
+  (*
+  **   v0 := (x * B0) + (v3 * B3) + (v2 * B2) + (v1 * B1);
+  **
+  ** v1 has only just been calculated, so it's added last in order to not have to wait for it.
+  *)
+  MULPS         XMM0, DQWORD PTR [RCX].TBlurParams32.B0DivFixed
+  MULPS         XMM3, XMM7                              // XMM3 <- v3 * B3
+  ADDPS         XMM0, XMM3
+  MOVAPS        XMM3, XMM2                              // v3 := v2
+  MULPS         XMM2, XMM6                              // XMM2 <- v2 * B2
+  ADDPS         XMM0, XMM2
+  MOVAPS        XMM2, XMM1                              // v2 := v1
+  MULPS         XMM1, XMM5                              // XMM1 <- v1 * B1
+  ADDPS         XMM1, XMM0                              // v1 := v0
+
+  MOVAPS        DQWORD PTR [RDX], XMM1
+
+  // Loop to next pixel
+  ADD           RAX, BlurStripWidth*8
+  ADD           RDX, 16
+  DEC           R8
+  JNZ           @LOOP
+
+  // Update v1, v2, v3 for backward filter
+  MOVAPS        DQWORD PTR [RCX].TBlurParams32.v1, XMM1
+  MOVAPS        DQWORD PTR [RCX].TBlurParams32.v2, XMM2
+  MOVAPS        DQWORD PTR [RCX].TBlurParams32.v3, XMM3
+{$else}
+{$message fatal 'Unsupported target'}
+{$ifend}
+{$if defined(TARGET_x64) and defined(FPC)}
+end['RAX', 'RDX', 'R8', 'XMM0', 'XMM1', 'XMM2', 'XMM3', 'XMM4', 'XMM5', 'XMM6', 'XMM7'];
+{$ifend}
+end;
+
+//------------------------------------------------------------------------------
+// Vertical pass, anti-causal filter (backward)
+// Also used for the horizontal pass if there is no vertical pass.
+//------------------------------------------------------------------------------
+procedure BlurBackwardOutput32_SSE41(Params: PBlurParams32); {$if defined(TARGET_x86) and defined(FPC)}assembler; nostackframe;{$ifend}
+  // Parameters (x86):
+  //   EAX <- Params
+  //   Preserves: EBX
+  //
+  // Parameters (x64):
+  //   RCX <- Params
+  //   Preserves: XMM6, XMM7
+  //
+  // SSE register usage:
+  //   XMM1: v1
+  //   XMM2: v2
+  //   XMM3: v3
+  //   XMM5: B1 | B1 | B1 | B1
+  //   XMM6: B2 | B2 | B2 | B2
+  //   XMM7: B3 | B3 | B3 | B3
+  //   XMM0, XMM4: misc use
+{$if defined(TARGET_x64) and defined(FPC)}begin{$ifend}
+asm
+{$if defined(TARGET_x86)}
+  PUSH          EBX
+
+  MOVAPS        XMM1, DQWORD PTR [EAX].TBlurParams32.v1
+  MOVAPS        XMM2, DQWORD PTR [EAX].TBlurParams32.v2
+  MOVAPS        XMM3, DQWORD PTR [EAX].TBlurParams32.v3
+  MOVAPS        XMM5, DQWORD PTR [EAX].TBlurParams32.B1
+  MOVAPS        XMM6, DQWORD PTR [EAX].TBlurParams32.B2
+  MOVAPS        XMM7, DQWORD PTR [EAX].TBlurParams32.B3
+  MOV           EBX, [EAX].TBlurParams32.Pixels
+  MOV           EDX, [EAX].TBlurParams32.Row
+  MOV           ECX, [EAX].TBlurParams32.Count
+
+@LOOP:
+  // Unpremultiply v1: Color := ColorPremult * 255 / Alpha
+  MOVAPS        XMM0, XMM1
+  MOVAPS        XMM4, XMM1
+  SHUFPS        XMM4, XMM4, $FF                         // XMM4 <- A | A | A | A
+  BLENDPS       XMM4, DQWORD PTR [EAX].TBlurParams32.Float255, 8 // XMM4 <- 255 | A | A | A
+  MAXPS         XMM4, DQWORD PTR [EAX].TBlurParams32.Half // Avoid division by zero
+  MULPS         XMM0, DQWORD PTR [EAX].TBlurParams32.Float255
+  DIVPS         XMM0, XMM4
+  CMPNLEPS      XMM4, DQWORD PTR [EAX].TBlurParams32.Half // Mask; Zero if alpha is zero after rounding
+  ANDPS         XMM0, XMM4
+  CVTPS2DQ      XMM0, XMM0
+  PACKSSDW      XMM0, XMM0
+  PACKUSWB      XMM0, XMM0
+  MOVD          DWORD PTR [EBX], XMM0
+
+  MOVAPS        XMM0, DQWORD PTR [EDX]                  // XMM0 <- x
+
+  (*
+  **   v0 := (x * B0) + (v3 * B3) + (v2 * B2) + (v1 * B1);
+  **
+  ** v1 has only just been calculated, so it's added last in order to not have to wait for it.
+  *)
+  MULPS         XMM0, DQWORD PTR [EAX].TBlurParams32.B0
+  MULPS         XMM3, XMM7                              // XMM3 <- v3 * B3
+  ADDPS         XMM0, XMM3
+  MOVAPS        XMM3, XMM2                              // v3 := v2
+  MULPS         XMM2, XMM6                              // XMM2 <- v2 * B2
+  ADDPS         XMM0, XMM2
+  MOVAPS        XMM2, XMM1                              // v2 := v1
+  MULPS         XMM1, XMM5                              // XMM1 <- v1 * B1
+  ADDPS         XMM1, XMM0                              // v1 := v0
+
+  // Loop to next (previous actually) pixel
+  SUB           EBX, [EAX].TBlurParams32.OutputStep
+  SUB           EDX, 16
+  DEC           ECX
+  JNZ           @LOOP
+
+  POP           EBX
+{$elseif defined(TARGET_x64)}
+{$IFNDEF FPC}
+  .SAVENV XMM6
+  .SAVENV XMM7
+{$ENDIF}
+
+  MOVAPS        XMM1, DQWORD PTR [RCX].TBlurParams32.v1
+  MOVAPS        XMM2, DQWORD PTR [RCX].TBlurParams32.v2
+  MOVAPS        XMM3, DQWORD PTR [RCX].TBlurParams32.v3
+  MOVAPS        XMM5, DQWORD PTR [RCX].TBlurParams32.B1
+  MOVAPS        XMM6, DQWORD PTR [RCX].TBlurParams32.B2
+  MOVAPS        XMM7, DQWORD PTR [RCX].TBlurParams32.B3
+  MOV           RAX, [RCX].TBlurParams32.Pixels
+  MOV           RDX, [RCX].TBlurParams32.Row
+  MOV           R8, [RCX].TBlurParams32.Count
+
+@LOOP:
+  // Unpremultiply v1: Color := ColorPremult * 255 / Alpha
+  MOVAPS        XMM0, XMM1
+  MOVAPS        XMM4, XMM1
+  SHUFPS        XMM4, XMM4, $FF                         // XMM4 <- A | A | A | A
+  BLENDPS       XMM4, DQWORD PTR [RCX].TBlurParams32.Float255, 8 // XMM4 <- 255 | A | A | A
+  MAXPS         XMM4, DQWORD PTR [RCX].TBlurParams32.Half // Avoid division by zero
+  MULPS         XMM0, DQWORD PTR [RCX].TBlurParams32.Float255
+  DIVPS         XMM0, XMM4
+  CMPNLEPS      XMM4, DQWORD PTR [RCX].TBlurParams32.Half // Mask; Zero if alpha is zero after rounding
+  ANDPS         XMM0, XMM4
+  CVTPS2DQ      XMM0, XMM0
+  PACKSSDW      XMM0, XMM0
+  PACKUSWB      XMM0, XMM0
+  MOVD          DWORD PTR [RAX], XMM0
+
+  MOVAPS        XMM0, DQWORD PTR [RDX]                  // XMM0 <- x
+
+  (*
+  **   v0 := (x * B0) + (v3 * B3) + (v2 * B2) + (v1 * B1);
+  **
+  ** v1 has only just been calculated, so it's added last in order to not have to wait for it.
+  *)
+  MULPS         XMM0, DQWORD PTR [RCX].TBlurParams32.B0
+  MULPS         XMM3, XMM7                              // XMM3 <- v3 * B3
+  ADDPS         XMM0, XMM3
+  MOVAPS        XMM3, XMM2                              // v3 := v2
+  MULPS         XMM2, XMM6                              // XMM2 <- v2 * B2
+  ADDPS         XMM0, XMM2
+  MOVAPS        XMM2, XMM1                              // v2 := v1
+  MULPS         XMM1, XMM5                              // XMM1 <- v1 * B1
+  ADDPS         XMM1, XMM0                              // v1 := v0
+
+  // Loop to next (previous actually) pixel
+  SUB           RAX, [RCX].TBlurParams32.OutputStep
+  SUB           RDX, 16
+  DEC           R8
+  JNZ           @LOOP
+{$else}
+{$message fatal 'Unsupported target'}
+{$ifend}
+{$if defined(TARGET_x64) and defined(FPC)}
+end['RAX', 'RDX', 'R8', 'XMM0', 'XMM1', 'XMM2', 'XMM3', 'XMM4', 'XMM5', 'XMM6', 'XMM7'];
+{$ifend}
+end;
+
+{$ifdef IIR_BLUR_DIV_LUT}
+//------------------------------------------------------------------------------
+// Horizontal pass, causal filter (forward), with gamma correction
+//------------------------------------------------------------------------------
+procedure GammaBlurForwardHorizontal32_SSE41(Params: PBlurParams32); {$if defined(TARGET_x86) and defined(FPC)}assembler; nostackframe;{$ifend}
+  // Parameters (x86):
+  //   EAX <- Params
+  //   Preserves: EBX, ESI, EDI
+  //
+  // Parameters (x64):
+  //   RCX <- Params
+  //   Preserves: XMM6, XMM7
+  //
+  // SSE register usage:
+  //   XMM1: v1
+  //   XMM2: v2
+  //   XMM3: v3
+  //   XMM5: B1 | B1 | B1 | B1
+  //   XMM6: B2 | B2 | B2 | B2
+  //   XMM7: B3 | B3 | B3 | B3
+  //   XMM0, XMM4: misc use
+{$if defined(TARGET_x64) and defined(FPC)}begin{$ifend}
+asm
+{$if defined(TARGET_x86)}
+  PUSH          EBX
+  PUSH          ESI
+  PUSH          EDI
+
+  MOV           EDI, EAX
+  MOVAPS        XMM1, DQWORD PTR [EDI].TBlurParams32.v1
+  MOVAPS        XMM2, DQWORD PTR [EDI].TBlurParams32.v2
+  MOVAPS        XMM3, DQWORD PTR [EDI].TBlurParams32.v3
+  MOVAPS        XMM5, DQWORD PTR [EDI].TBlurParams32.B1
+  MOVAPS        XMM6, DQWORD PTR [EDI].TBlurParams32.B2
+  MOVAPS        XMM7, DQWORD PTR [EDI].TBlurParams32.B3
+  MOV           EBX, [EDI].TBlurParams32.Pixels
+  MOV           EDX, [EDI].TBlurParams32.Row
+  MOV           ECX, [EDI].TBlurParams32.Count
+  MOV           ESI, [EDI].TBlurParams32.LUT
+
+@LOOP:
+  // Convert to linear color space
+  MOVZX         EAX, BYTE PTR [EBX]
+  MOVSS         XMM0, DWORD PTR [ESI+EAX*4].TGammaBlurLUT.Decode
+  MOVZX         EAX, BYTE PTR [EBX+1]
+  INSERTPS      XMM0, DWORD PTR [ESI+EAX*4].TGammaBlurLUT.Decode, $10
+  MOVZX         EAX, BYTE PTR [EBX+2]
+  INSERTPS      XMM0, DWORD PTR [ESI+EAX*4].TGammaBlurLUT.Decode, $20
+  MOVZX         EAX, BYTE PTR [EBX+3]
+  MOVSS         XMM4, DWORD PTR [ESI+EAX*4].TGammaBlurLUT.Alpha
+  // Premultiply
+  SHUFPS        XMM4, XMM4, $00                         // XMM4 <- A | A | A | A
+  BLENDPS       XMM0, DQWORD PTR [EDI].TBlurParams32.One, 8 // XMM0 <- 1 | R | G | B
+  MULPS         XMM0, XMM4
+
+  (*
+  **   v0 := (x * B0) + (v3 * B3) + (v2 * B2) + (v1 * B1);
+  **
+  ** v1 has only just been calculated, so it's added last in order to not have to wait for it.
+  *)
+  MULPS         XMM0, DQWORD PTR [EDI].TBlurParams32.B0
+  MULPS         XMM3, XMM7                              // XMM3 <- v3 * B3
+  ADDPS         XMM0, XMM3
+  MOVAPS        XMM3, XMM2                              // v3 := v2
+  MULPS         XMM2, XMM6                              // XMM2 <- v2 * B2
+  ADDPS         XMM0, XMM2
+  MOVAPS        XMM2, XMM1                              // v2 := v1
+  MULPS         XMM1, XMM5                              // XMM1 <- v1 * B1
+  ADDPS         XMM1, XMM0                              // v1 := v0
+
+  MOVAPS        DQWORD PTR [EDX], XMM1
+
+  // Loop to next pixel
+  ADD           EBX, 4
+  ADD           EDX, 16
+  DEC           ECX
+  JNZ           @LOOP
+
+  // Update v1, v2, v3 for backward filter
+  MOVAPS        DQWORD PTR [EDI].TBlurParams32.v1, XMM1
+  MOVAPS        DQWORD PTR [EDI].TBlurParams32.v2, XMM2
+  MOVAPS        DQWORD PTR [EDI].TBlurParams32.v3, XMM3
+
+  POP           EDI
+  POP           ESI
+  POP           EBX
+{$elseif defined(TARGET_x64)}
+{$IFNDEF FPC}
+  .SAVENV XMM6
+  .SAVENV XMM7
+{$ENDIF}
+
+  MOVAPS        XMM1, DQWORD PTR [RCX].TBlurParams32.v1
+  MOVAPS        XMM2, DQWORD PTR [RCX].TBlurParams32.v2
+  MOVAPS        XMM3, DQWORD PTR [RCX].TBlurParams32.v3
+  MOVAPS        XMM5, DQWORD PTR [RCX].TBlurParams32.B1
+  MOVAPS        XMM6, DQWORD PTR [RCX].TBlurParams32.B2
+  MOVAPS        XMM7, DQWORD PTR [RCX].TBlurParams32.B3
+  MOV           RAX, [RCX].TBlurParams32.Pixels
+  MOV           RDX, [RCX].TBlurParams32.Row
+  MOV           R8, [RCX].TBlurParams32.Count
+  MOV           R9, [RCX].TBlurParams32.LUT
+
+@LOOP:
+  // Convert to linear color space
+  MOVZX         R10D, BYTE PTR [RAX]
+  MOVSS         XMM0, DWORD PTR [R9+R10*4].TGammaBlurLUT.Decode
+  MOVZX         R10D, BYTE PTR [RAX+1]
+  INSERTPS      XMM0, DWORD PTR [R9+R10*4].TGammaBlurLUT.Decode, $10
+  MOVZX         R10D, BYTE PTR [RAX+2]
+  INSERTPS      XMM0, DWORD PTR [R9+R10*4].TGammaBlurLUT.Decode, $20
+  MOVZX         R10D, BYTE PTR [RAX+3]
+  MOVSS         XMM4, DWORD PTR [R9+R10*4].TGammaBlurLUT.Alpha
+  // Premultiply
+  SHUFPS        XMM4, XMM4, $00                         // XMM4 <- A | A | A | A
+  BLENDPS       XMM0, DQWORD PTR [RCX].TBlurParams32.One, 8 // XMM0 <- 1 | R | G | B
+  MULPS         XMM0, XMM4
+
+  (*
+  **   v0 := (x * B0) + (v3 * B3) + (v2 * B2) + (v1 * B1);
+  **
+  ** v1 has only just been calculated, so it's added last in order to not have to wait for it.
+  *)
+  MULPS         XMM0, DQWORD PTR [RCX].TBlurParams32.B0
+  MULPS         XMM3, XMM7                              // XMM3 <- v3 * B3
+  ADDPS         XMM0, XMM3
+  MOVAPS        XMM3, XMM2                              // v3 := v2
+  MULPS         XMM2, XMM6                              // XMM2 <- v2 * B2
+  ADDPS         XMM0, XMM2
+  MOVAPS        XMM2, XMM1                              // v2 := v1
+  MULPS         XMM1, XMM5                              // XMM1 <- v1 * B1
+  ADDPS         XMM1, XMM0                              // v1 := v0
+
+  MOVAPS        DQWORD PTR [RDX], XMM1
+
+  // Loop to next pixel
+  ADD           RAX, 4
+  ADD           RDX, 16
+  DEC           R8
+  JNZ           @LOOP
+
+  // Update v1, v2, v3 for backward filter
+  MOVAPS        DQWORD PTR [RCX].TBlurParams32.v1, XMM1
+  MOVAPS        DQWORD PTR [RCX].TBlurParams32.v2, XMM2
+  MOVAPS        DQWORD PTR [RCX].TBlurParams32.v3, XMM3
+{$else}
+{$message fatal 'Unsupported target'}
+{$ifend}
+{$if defined(TARGET_x64) and defined(FPC)}
+end['RAX', 'RDX', 'R8', 'R9', 'R10', 'XMM0', 'XMM1', 'XMM2', 'XMM3', 'XMM4', 'XMM5', 'XMM6', 'XMM7'];
+{$ifend}
+end;
+
+//------------------------------------------------------------------------------
+// Vertical pass, anti-causal filter (backward), with gamma correction
+//------------------------------------------------------------------------------
+procedure GammaBlurBackwardOutput32_SSE41(Params: PBlurParams32); {$if defined(TARGET_x86) and defined(FPC)}assembler; nostackframe;{$ifend}
+  // Parameters (x86):
+  //   EAX <- Params
+  //   Preserves: EBX, ESI, EDI
+  //
+  // Parameters (x64):
+  //   RCX <- Params
+  //   Preserves: XMM6, XMM7
+  //
+  // SSE register usage:
+  //   XMM1: v1
+  //   XMM2: v2
+  //   XMM3: v3
+  //   XMM5: B1 | B1 | B1 | B1
+  //   XMM6: B2 | B2 | B2 | B2
+  //   XMM7: B3 | B3 | B3 | B3
+  //   XMM0, XMM4: misc use
+{$if defined(TARGET_x64) and defined(FPC)}begin{$ifend}
+asm
+{$if defined(TARGET_x86)}
+  PUSH          EBX
+  PUSH          ESI
+  PUSH          EDI
+
+  MOV           EDI, EAX
+  MOVAPS        XMM1, DQWORD PTR [EDI].TBlurParams32.v1
+  MOVAPS        XMM2, DQWORD PTR [EDI].TBlurParams32.v2
+  MOVAPS        XMM3, DQWORD PTR [EDI].TBlurParams32.v3
+  MOVAPS        XMM5, DQWORD PTR [EDI].TBlurParams32.B1
+  MOVAPS        XMM6, DQWORD PTR [EDI].TBlurParams32.B2
+  MOVAPS        XMM7, DQWORD PTR [EDI].TBlurParams32.B3
+  MOV           EBX, [EDI].TBlurParams32.Pixels
+  MOV           EDX, [EDI].TBlurParams32.Row
+  MOV           ECX, [EDI].TBlurParams32.Count
+  MOV           ESI, [EDI].TBlurParams32.LUT
+
+@LOOP:
+  // Unpremultiply v1: Color := ColorPremult * GammaEncodeMax / Alpha
+  MOVAPS        XMM0, XMM1
+  MOVAPS        XMM4, XMM1
+  SHUFPS        XMM4, XMM4, $FF                         // XMM4 <- A | A | A | A
+  BLENDPS       XMM4, DQWORD PTR [EDI].TBlurParams32.Float255, 8 // XMM4 <- 255 | A | A | A
+  MAXPS         XMM4, DQWORD PTR [EDI].TBlurParams32.Half // Avoid division by zero
+  MULPS         XMM0, DQWORD PTR [EDI].TBlurParams32.EncodeScale
+  DIVPS         XMM0, XMM4
+  CMPNLEPS      XMM4, DQWORD PTR [EDI].TBlurParams32.Half // Mask; Zero if alpha is zero after rounding
+  ANDPS         XMM0, XMM4
+  MINPS         XMM0, DQWORD PTR [EDI].TBlurParams32.EncodeScale
+  CVTPS2DQ      XMM0, XMM0
+  PACKUSDW      XMM0, XMM0                              // Negative values are clamped to 0
+
+  // Convert to gamma/sRGB color space
+  PEXTRW        EAX, XMM0, 0
+  MOVZX         EAX, BYTE PTR [ESI+EAX].TGammaBlurLUT.Encode
+  MOV           BYTE PTR [EBX], AL
+  PEXTRW        EAX, XMM0, 1
+  MOVZX         EAX, BYTE PTR [ESI+EAX].TGammaBlurLUT.Encode
+  MOV           BYTE PTR [EBX+1], AL
+  PEXTRW        EAX, XMM0, 2
+  MOVZX         EAX, BYTE PTR [ESI+EAX].TGammaBlurLUT.Encode
+  MOV           BYTE PTR [EBX+2], AL
+  PEXTRW        EAX, XMM0, 3
+  MOV           BYTE PTR [EBX+3], AL
+
+  MOVAPS        XMM0, DQWORD PTR [EDX]                  // XMM0 <- x
+
+  (*
+  **   v0 := (x * B0) + (v3 * B3) + (v2 * B2) + (v1 * B1);
+  **
+  ** v1 has only just been calculated, so it's added last in order to not have to wait for it.
+  *)
+  MULPS         XMM0, DQWORD PTR [EDI].TBlurParams32.B0
+  MULPS         XMM3, XMM7                              // XMM3 <- v3 * B3
+  ADDPS         XMM0, XMM3
+  MOVAPS        XMM3, XMM2                              // v3 := v2
+  MULPS         XMM2, XMM6                              // XMM2 <- v2 * B2
+  ADDPS         XMM0, XMM2
+  MOVAPS        XMM2, XMM1                              // v2 := v1
+  MULPS         XMM1, XMM5                              // XMM1 <- v1 * B1
+  ADDPS         XMM1, XMM0                              // v1 := v0
+
+  // Loop to next (previous actually) pixel
+  SUB           EBX, [EDI].TBlurParams32.OutputStep
+  SUB           EDX, 16
+  DEC           ECX
+  JNZ           @LOOP
+
+  POP           EDI
+  POP           ESI
+  POP           EBX
+{$elseif defined(TARGET_x64)}
+{$IFNDEF FPC}
+  .SAVENV XMM6
+  .SAVENV XMM7
+{$ENDIF}
+
+  MOVAPS        XMM1, DQWORD PTR [RCX].TBlurParams32.v1
+  MOVAPS        XMM2, DQWORD PTR [RCX].TBlurParams32.v2
+  MOVAPS        XMM3, DQWORD PTR [RCX].TBlurParams32.v3
+  MOVAPS        XMM5, DQWORD PTR [RCX].TBlurParams32.B1
+  MOVAPS        XMM6, DQWORD PTR [RCX].TBlurParams32.B2
+  MOVAPS        XMM7, DQWORD PTR [RCX].TBlurParams32.B3
+  MOV           RAX, [RCX].TBlurParams32.Pixels
+  MOV           RDX, [RCX].TBlurParams32.Row
+  MOV           R8, [RCX].TBlurParams32.Count
+  MOV           R9, [RCX].TBlurParams32.LUT
+
+@LOOP:
+  // Unpremultiply v1: Color := ColorPremult * GammaEncodeMax / Alpha
+  MOVAPS        XMM0, XMM1
+  MOVAPS        XMM4, XMM1
+  SHUFPS        XMM4, XMM4, $FF                         // XMM4 <- A | A | A | A
+  BLENDPS       XMM4, DQWORD PTR [RCX].TBlurParams32.Float255, 8 // XMM4 <- 255 | A | A | A
+  MAXPS         XMM4, DQWORD PTR [RCX].TBlurParams32.Half // Avoid division by zero
+  MULPS         XMM0, DQWORD PTR [RCX].TBlurParams32.EncodeScale
+  DIVPS         XMM0, XMM4
+  CMPNLEPS      XMM4, DQWORD PTR [RCX].TBlurParams32.Half // Mask; Zero if alpha is zero after rounding
+  ANDPS         XMM0, XMM4
+  MINPS         XMM0, DQWORD PTR [RCX].TBlurParams32.EncodeScale
+  CVTPS2DQ      XMM0, XMM0
+  PACKUSDW      XMM0, XMM0                              // Negative values are clamped to 0
+
+  // Convert to gamma/sRGB color space
+  PEXTRW        R10D, XMM0, 0
+  MOVZX         R10D, BYTE PTR [R9+R10].TGammaBlurLUT.Encode
+  MOV           BYTE PTR [RAX], R10B
+  PEXTRW        R10D, XMM0, 1
+  MOVZX         R10D, BYTE PTR [R9+R10].TGammaBlurLUT.Encode
+  MOV           BYTE PTR [RAX+1], R10B
+  PEXTRW        R10D, XMM0, 2
+  MOVZX         R10D, BYTE PTR [R9+R10].TGammaBlurLUT.Encode
+  MOV           BYTE PTR [RAX+2], R10B
+  PEXTRW        R10D, XMM0, 3
+  MOV           BYTE PTR [RAX+3], R10B
+
+  MOVAPS        XMM0, DQWORD PTR [RDX]                  // XMM0 <- x
+
+  (*
+  **   v0 := (x * B0) + (v3 * B3) + (v2 * B2) + (v1 * B1);
+  **
+  ** v1 has only just been calculated, so it's added last in order to not have to wait for it.
+  *)
+  MULPS         XMM0, DQWORD PTR [RCX].TBlurParams32.B0
+  MULPS         XMM3, XMM7                              // XMM3 <- v3 * B3
+  ADDPS         XMM0, XMM3
+  MOVAPS        XMM3, XMM2                              // v3 := v2
+  MULPS         XMM2, XMM6                              // XMM2 <- v2 * B2
+  ADDPS         XMM0, XMM2
+  MOVAPS        XMM2, XMM1                              // v2 := v1
+  MULPS         XMM1, XMM5                              // XMM1 <- v1 * B1
+  ADDPS         XMM1, XMM0                              // v1 := v0
+
+  // Loop to next (previous actually) pixel
+  SUB           RAX, [RCX].TBlurParams32.OutputStep
+  SUB           RDX, 16
+  DEC           R8
+  JNZ           @LOOP
+{$else}
+{$message fatal 'Unsupported target'}
+{$ifend}
+{$if defined(TARGET_x64) and defined(FPC)}
+end['RAX', 'RDX', 'R8', 'R9', 'R10', 'XMM0', 'XMM1', 'XMM2', 'XMM3', 'XMM4', 'XMM5', 'XMM6', 'XMM7'];
+{$ifend}
+end;
+
+{$endif IIR_BLUR_DIV_LUT}
+
+//------------------------------------------------------------------------------
+// MXCSR access
+// Note: SetMXCSR in the System unit can't be used here as it also modifies a global variable.
+//------------------------------------------------------------------------------
+procedure GetThreadMXCSR(var Value: Cardinal); {$if defined(FPC)}assembler; nostackframe;{$ifend}
+asm
+{$if defined(TARGET_x86)}
+  STMXCSR       DWORD PTR [EAX]
+{$elseif defined(TARGET_x64)}
+  STMXCSR       DWORD PTR [RCX]
+{$ifend}
+end;
+
+procedure SetThreadMXCSR(var Value: Cardinal); {$if defined(FPC)}assembler; nostackframe;{$ifend}
+asm
+{$if defined(TARGET_x86)}
+  LDMXCSR       DWORD PTR [EAX]
+{$elseif defined(TARGET_x64)}
+  LDMXCSR       DWORD PTR [RCX]
+{$ifend}
+end;
+
+{$ifend}
+
+//------------------------------------------------------------------------------
+// Core function
+//
+// Same filter as InternalRecursiveGaussianBlur, [1] with the edge correction from [3], but with all four channels of
+// a pixel processed together instead of one channel at a time.
+//
+// GammaLUT: Lookup tables for gamma correction. Nil for no gamma correction.
+//------------------------------------------------------------------------------
+procedure InternalRecursiveGaussianBlur32(Src, Dst: TCustomBitmap32; Sigma: TFloat; TwoDimensional: boolean; GammaLUT: Pointer = nil);
+const
+  Alignment = 64; // Cache line. The SIMD functions require at least 16
+var
+  B: TQuadFloat;
+  M: TNineFloats; // [3] Fix boundary
+  Params: PBlurParams32;
+  RowBuffer: PByte;
+  Buffer: PByte; // Output of the horizontal pass
+  StripBuffer, OutStripBuffer: PByte;
+  FirstPass, LastPass: TIIR_BlurPass32Proc;
+
+  procedure LoadPixel(Pixel: PColor32Entry; var v: TQuadFloat);
+  var
+    Scale: TFloat;
+{$ifdef IIR_BLUR_DIV_LUT}
+    Channel: integer;
+{$endif IIR_BLUR_DIV_LUT}
+  begin
+{$ifdef IIR_BLUR_DIV_LUT}
+    if (GammaLUT <> nil) then
+    begin
+      for Channel := 0 to 2 do
+        v[Channel] := PGammaBlurLUT(GammaLUT).Decode[Pixel.Planes[Channel]] * Pixel.A;
+      v[3] := Pixel.A;
+      exit;
+    end;
+{$endif IIR_BLUR_DIV_LUT}
+
+    Scale := Pixel.A * OneOver255;
+    v[0] := Pixel.Planes[0] * Scale;
+    v[1] := Pixel.Planes[1] * Scale;
+    v[2] := Pixel.Planes[2] * Scale;
+    v[3] := Pixel.A;
+  end;
+
+  procedure LoadFixed(Pixel: PSmallInt; var v: TQuadFloat);
+  var
+    Channel: integer;
+  begin
+    for Channel := 0 to 3 do
+    begin
+      v[Channel] := Pixel^ * (1 / BlurFixedScale);
+      Inc(Pixel);
+    end;
+  end;
+
+  procedure FilterForward(Pass: TIIR_BlurPass32Proc; pIn: Pointer; Width: integer);
+  begin
+    // [2] Equation (20)
+    // Note: There is no need to divide by the sum of B[0..3] as it is always 1. v1 contains the first pixel.
+    Params.v2 := Params.v1;
+    Params.v3 := Params.v1;
+
+    Params.Pixels := pIn;
+    Params.Row := RowBuffer;
+    Params.Count := Width;
+
+    Pass(Params);
+  end;
+
+  procedure FilterBackward(Pass: TIIR_BlurPass32Proc; pOut: Pointer; Width: integer; const iPlus: TQuadFloat);
+  var
+    Channel: integer;
+    v: TQuadFloat;
+  begin
+    (*
+    ** [3] Apply Triggs/Sdika edge correction
+    *)
+    for Channel := 0 to 3 do
+    begin
+      v[0] := 0;
+      v[1] := Params.v1[Channel];
+      v[2] := Params.v2[Channel];
+      v[3] := Params.v3[Channel];
+
+      IIR_BlurApplyEdgeCorrection(@iPlus[Channel], B, v, M);
+
+      Params.v1[Channel] := v[1];
+      Params.v2[Channel] := v[2];
+      Params.v3[Channel] := v[3];
+    end;
+
+    // We already have the last pixel, in v1, so the filter continues with the second last.
+    // pOut points to the last pixel.
+    Params.Pixels := pOut;
+    Params.Row := RowBuffer + (Width-2) * SizeOf(TQuadFloat);
+    Params.Count := Width;
+
+    Pass(Params);
+  end;
+
+  procedure BlurRow(Row: integer; Width: integer);
+  var
+    pIn, pOut: PByte;
+    iPlus: TQuadFloat;
+  begin
+    (*
+    ** Causal filter (forward)
+    *)
+    pIn := PByte(Src.Bits) + NativeInt(Row) * Width * SizeOf(TColor32);
+
+    LoadPixel(PColor32Entry(pIn), Params.v1);
+    LoadPixel(PColor32Entry(pIn + (Width-1) * SizeOf(TColor32)), iPlus);
+
+    FilterForward(FirstPass, pIn, Width);
+
+    (*
+    ** Anti-causal filter (backward)
+    *)
+    if (TwoDimensional) then
+    begin
+      pOut := Buffer + (NativeInt(Row+1) * Width - 1) * 4*SizeOf(SmallInt);
+      FilterBackward(IIR_BlurBackwardHorizontal32, pOut, Width, iPlus);
+    end else
+    begin
+      pOut := PByte(Dst.Bits) + (NativeInt(Row+1) * Width - 1) * SizeOf(TColor32);
+      FilterBackward(LastPass, pOut, Width, iPlus);
+    end;
+  end;
+
+  procedure BlurColumn(Col: integer; Height: integer);
+  var
+    pIn, pOut: PByte;
+    iPlus: TQuadFloat;
+  begin
+    (*
+    ** Causal filter (forward)
+    *)
+    pIn := StripBuffer + Col * 4*SizeOf(SmallInt);
+
+    LoadFixed(PSmallInt(pIn), Params.v1);
+    LoadFixed(PSmallInt(pIn + NativeInt(Height-1) * BlurStripWidth * 4*SizeOf(SmallInt)), iPlus);
+
+    FilterForward(IIR_BlurForwardVertical32, pIn, Height);
+
+    (*
+    ** Anti-causal filter (backward)
+    *)
+    pOut := OutStripBuffer + (NativeInt(Height-1) * BlurStripWidth + Col) * SizeOf(TColor32);
+
+    FilterBackward(LastPass, pOut, Height, iPlus);
+  end;
+
+  procedure CopyRows(pIn, pOut: PByte; InStride, OutStride: NativeInt; Size: integer; Height: integer);
+  var
+    i: integer;
+  begin
+    for i := 0 to Height-1 do
+    begin
+      MoveLongword(pIn^, pOut^, Size div 4);
+      Inc(pIn, InStride);
+      Inc(pOut, OutStride);
+    end;
+  end;
+
+  procedure BlurHorizontal;
+  var
+    i: integer;
+  begin
+    for i := 0 to Src.Height-1 do
+      BlurRow(i, Src.Width);
+  end;
+
+  procedure BlurVertical(Width, Height: integer);
+  var
+    i: integer;
+    Col, Cols: integer;
+  begin
+    (*
+    ** Instead of transposing the bitmap we copy a few columns at a time to a small buffer, blur them there, and
+    ** copy the result to the destination. Going directly down through the columns of the bitmap would be hard on
+    ** the cache.
+    *)
+
+    Col := 0;
+    while (Col < Width) do
+    begin
+      Cols := Min(BlurStripWidth, Width - Col);
+
+      CopyRows(Buffer + Col * 4*SizeOf(SmallInt), StripBuffer,
+        NativeInt(Width) * 4*SizeOf(SmallInt), BlurStripWidth * 4*SizeOf(SmallInt),
+        Cols * 4*SizeOf(SmallInt), Height);
+
+      for i := 0 to Cols-1 do
+        BlurColumn(i, Height);
+
+      CopyRows(OutStripBuffer, PByte(Dst.Bits) + Col * SizeOf(TColor32),
+        BlurStripWidth * SizeOf(TColor32), NativeInt(Width) * SizeOf(TColor32),
+        Cols * SizeOf(TColor32), Height);
+
+      Inc(Col, BlurStripWidth);
+    end;
+  end;
+
+  function Align(p: PByte): PByte;
+  begin
+    Result := PByte((NativeUInt(p) + Alignment-1) and not NativeUInt(Alignment-1));
+  end;
+
+var
+  i: integer;
+  StripSize, RowSize: NativeInt;
+  UnAlignBuffer: pointer;
+{$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2)) and defined(IIR_BLUR_SIMD)}
+  SaveMXCSR, NewMXCSR: Cardinal;
+{$ifend}
+begin
+  if (Sigma < GaussianRadiusToSigma) or (Src.Width <= 1) or (Src.Height <= 1) then
+  begin
+    if (Src <> Dst) then
+      Src.CopyMapTo(Dst);
+    exit;
+  end;
+
+  Dst.SetSize(Src.Width, Src.Height, False);
+
+  ComputeCoefficientsGaussianDerivative(Sigma, B);
+
+  // [3] Fix boundary
+  ComputeBoundaryCorrectionMatrix(B, M);
+
+  FirstPass := IIR_BlurForwardHorizontal32;
+  LastPass := IIR_BlurBackwardOutput32;
+{$ifdef IIR_BLUR_DIV_LUT}
+  if (GammaLUT <> nil) then
+  begin
+    FirstPass := IIR_GammaBlurForwardHorizontal32;
+    LastPass := IIR_GammaBlurBackwardOutput32;
+  end;
+{$endif IIR_BLUR_DIV_LUT}
+
+  StripSize := NativeInt(Src.Height) * BlurStripWidth;
+  // Make room for v1, v2, v3 at both ends of the row
+  RowSize := (NativeInt(Max(Src.Height, Src.Width)) + 3 + 2) * SizeOf(TQuadFloat);
+
+  UnAlignBuffer := nil;
+  Buffer := nil;
+  try
+    GetMem(UnAlignBuffer, SizeOf(TBlurParams32) + StripSize * (4*SizeOf(SmallInt) + SizeOf(TColor32)) + RowSize + 3*Alignment);
+    if (TwoDimensional) then
+      GetMem(Buffer, NativeInt(Src.Width) * Src.Height * 4*SizeOf(SmallInt));
+
+    Params := PBlurParams32(Align(UnAlignBuffer));
+    StripBuffer := Align(PByte(Params) + SizeOf(TBlurParams32));
+    OutStripBuffer := StripBuffer + StripSize * 4*SizeOf(SmallInt);
+    RowBuffer := Align(OutStripBuffer + StripSize * SizeOf(TColor32));
+
+    // The SIMD version reads one pixel past the first so make sure there's something sensible there
+    FillChar(RowBuffer^, 3 * SizeOf(TQuadFloat), 0);
+    Inc(RowBuffer, 3 * SizeOf(TQuadFloat));
+
+    for i := 0 to 3 do
+    begin
+      Params.B0[i] := B[0];
+      Params.B1[i] := B[1];
+      Params.B2[i] := B[2];
+      Params.B3[i] := B[3];
+      Params.B0Div255[i] := B[0] / 255;
+      Params.B0DivFixed[i] := B[0] / BlurFixedScale;
+      Params.FixedScale[i] := BlurFixedScale;
+      Params.Float255[i] := 255;
+      Params.Half[i] := 0.5;
+      Params.One[i] := 1;
+      Params.EncodeScale[i] := GammaEncodeMax;
+      Params.Int255[i] := 255;
+    end;
+    Params.EncodeScale[3] := 255; // No gamma correction of alpha
+    Params.LUT := GammaLUT;
+
+    if (TwoDimensional) then
+      Params.OutputStep := BlurStripWidth * SizeOf(TColor32)
+    else
+      Params.OutputStep := SizeOf(TColor32);
+
+{$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2)) and defined(IIR_BLUR_SIMD)}
+    SaveMXCSR := 0;
+    if (@IIR_BlurForwardVertical32 = @BlurForwardVertical32_SSE41) then
+    begin
+      GetThreadMXCSR(SaveMXCSR);
+      // Disable denormals. These make the filter several times slower
+      NewMXCSR := SaveMXCSR or $8040; // FTZ: Flush To Zero, DAZ: Denormals Are Zero
+      SetThreadMXCSR(NewMXCSR);
+    end;
+    try
+{$ifend}
+
+      BlurHorizontal;
+
+      if (TwoDimensional) then
+        BlurVertical(Src.Width, Src.Height);
+
+{$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2)) and defined(IIR_BLUR_SIMD)}
+    finally
+      if (SaveMXCSR <> 0) then
+        SetThreadMXCSR(SaveMXCSR);
+    end;
+{$ifend}
+  finally
+    FreeMem(Buffer);
+    FreeMem(UnAlignBuffer);
+  end;
+end;
+
+//------------------------------------------------------------------------------
+
+procedure RecursiveGaussianBlurRadius32(Src, Dst: TCustomBitmap32; Radius: TFloat);
+begin
+  InternalRecursiveGaussianBlur32(Src, Dst, Radius * GaussianRadiusToSigma, True);
+end;
+
+procedure RecursiveGaussianBlurHorizontalRadius32(Src, Dst: TCustomBitmap32; Radius: TFloat);
+begin
+  InternalRecursiveGaussianBlur32(Src, Dst, Radius * GaussianRadiusToSigma, False);
+end;
+
+{$ifdef IIR_BLUR_DIV_LUT}
+procedure RecursiveGaussianBlurRadiusGamma32(Src, Dst: TCustomBitmap32; Radius: TFloat);
+begin
+  InternalRecursiveGaussianBlur32(Src, Dst, Radius * GaussianRadiusToSigma, True, @TPremultiplyLUT.GammaPremultiplyLUT.GammaBlurLUT);
+end;
+
+procedure RecursiveGaussianBlurHorizontalRadiusGamma32(Src, Dst: TCustomBitmap32; Radius: TFloat);
+begin
+  InternalRecursiveGaussianBlur32(Src, Dst, Radius * GaussianRadiusToSigma, False, @TPremultiplyLUT.GammaPremultiplyLUT.GammaBlurLUT);
+end;
+{$endif IIR_BLUR_DIV_LUT}
+
+
+//------------------------------------------------------------------------------
+//
 //      Registration of internal bindings
 //
 //------------------------------------------------------------------------------
 procedure RegisterBindings;
+var
+  i: integer;
 begin
+  for i := Low(ByteDiv255) to High(ByteDiv255) do
+    ByteDiv255[i] := i / 255;
+
   BlurRegistry.RegisterBinding(@@IIR_BlurFilterForward, 'IIR_BlurFilterForward');
   BlurRegistry.RegisterBinding(@@IIR_BlurFilterBackward, 'IIR_BlurFilterBackward');
   BlurRegistry.RegisterBinding(@@IIR_BlurApplyEdgeCorrection, 'IIR_BlurApplyEdgeCorrection');
+
+  BlurRegistry.RegisterBinding(@@IIR_BlurForwardHorizontal32, 'IIR_BlurForwardHorizontal32');
+  BlurRegistry.RegisterBinding(@@IIR_BlurBackwardHorizontal32, 'IIR_BlurBackwardHorizontal32');
+  BlurRegistry.RegisterBinding(@@IIR_BlurForwardVertical32, 'IIR_BlurForwardVertical32');
+  BlurRegistry.RegisterBinding(@@IIR_BlurBackwardOutput32, 'IIR_BlurBackwardOutput32');
+{$ifdef IIR_BLUR_DIV_LUT}
+  BlurRegistry.RegisterBinding(@@IIR_GammaBlurForwardHorizontal32, 'IIR_GammaBlurForwardHorizontal32');
+  BlurRegistry.RegisterBinding(@@IIR_GammaBlurBackwardOutput32, 'IIR_GammaBlurBackwardOutput32');
+{$endif IIR_BLUR_DIV_LUT}
 
 {$ifdef IIR_BLUR_DEFAULT}
   // Register as default Blur32 implementation
@@ -1553,12 +3152,42 @@ begin
   BlurRegistry[@@HorizontalBlur32].Add(         @RecursiveGaussianBlurHorizontalRadius, [isPascal]).Name := 'RecursiveGaussianBlurHorizontalRadius';
   BlurRegistry[@@GammaHorizontalBlur32].Add(    @RecursiveGaussianBlurHorizontalRadiusGamma, [isPascal]).Name := 'RecursiveGaussianBlurHorizontalRadiusGamma';
 
+{$ifdef IIR_BLUR_DEFAULT}
+  BlurRegistry[@@Blur32Proc].Add(               @RecursiveGaussianBlurRadius32,       [isPascal], -256).Name := 'RecursiveGaussianBlurRadius32';
+{$ifdef IIR_BLUR_DIV_LUT}
+  BlurRegistry[@@GammaBlur32Proc].Add(          @RecursiveGaussianBlurRadiusGamma32,  [isPascal], -256).Name := 'RecursiveGaussianBlurRadiusGamma32';
+{$endif IIR_BLUR_DIV_LUT}
+{$endif IIR_BLUR_DEFAULT}
+
+  BlurRegistry[@@HorizontalBlur32].Add(         @RecursiveGaussianBlurHorizontalRadius32, [isPascal], -256).Name := 'RecursiveGaussianBlurHorizontalRadius32';
+{$ifdef IIR_BLUR_DIV_LUT}
+  BlurRegistry[@@GammaHorizontalBlur32].Add(    @RecursiveGaussianBlurHorizontalRadiusGamma32, [isPascal], -256).Name := 'RecursiveGaussianBlurHorizontalRadiusGamma32';
+{$endif IIR_BLUR_DIV_LUT}
+
+  BlurRegistry[@@IIR_BlurForwardHorizontal32].Add(@BlurForwardHorizontal32_Pas,       [isPascal]).Name := 'BlurForwardHorizontal32_Pas';
+  BlurRegistry[@@IIR_BlurBackwardHorizontal32].Add(@BlurBackwardHorizontal32_Pas,     [isPascal]).Name := 'BlurBackwardHorizontal32_Pas';
+  BlurRegistry[@@IIR_BlurForwardVertical32].Add(@BlurForwardVertical32_Pas,           [isPascal]).Name := 'BlurForwardVertical32_Pas';
+  BlurRegistry[@@IIR_BlurBackwardOutput32].Add(@BlurBackwardOutput32_Pas,             [isPascal]).Name := 'BlurBackwardOutput32_Pas';
+{$ifdef IIR_BLUR_DIV_LUT}
+  BlurRegistry[@@IIR_GammaBlurForwardHorizontal32].Add(@GammaBlurForwardHorizontal32_Pas, [isPascal]).Name := 'GammaBlurForwardHorizontal32_Pas';
+  BlurRegistry[@@IIR_GammaBlurBackwardOutput32].Add(@GammaBlurBackwardOutput32_Pas,   [isPascal]).Name := 'GammaBlurBackwardOutput32_Pas';
+{$endif IIR_BLUR_DIV_LUT}
+
   BlurRegistry[@@IIR_BlurFilterForward].Add(    @BlurFilterForward_Pas,               [isPascal]).Name := 'BlurFilterForward_Pas';
   BlurRegistry[@@IIR_BlurFilterBackward].Add(   @BlurFilterBackward_Pas,              [isPascal]).Name := 'BlurFilterBackward_Pas';
   BlurRegistry[@@IIR_BlurApplyEdgeCorrection].Add(@BlurApplyEdgeCorrection_Pas,         [isPascal]).Name := 'BlurApplyEdgeCorrection_Pas';
 
 {$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2))}
 {$ifdef IIR_BLUR_SIMD}
+  BlurRegistry[@@IIR_BlurForwardHorizontal32].Add(@BlurForwardHorizontal32_SSE41,     [isSSE41]).Name := 'BlurForwardHorizontal32_SSE41';
+  BlurRegistry[@@IIR_BlurBackwardHorizontal32].Add(@BlurBackwardHorizontal32_SSE41,   [isSSE41]).Name := 'BlurBackwardHorizontal32_SSE41';
+  BlurRegistry[@@IIR_BlurForwardVertical32].Add(@BlurForwardVertical32_SSE41,         [isSSE41]).Name := 'BlurForwardVertical32_SSE41';
+  BlurRegistry[@@IIR_BlurBackwardOutput32].Add(@BlurBackwardOutput32_SSE41,           [isSSE41]).Name := 'BlurBackwardOutput32_SSE41';
+{$ifdef IIR_BLUR_DIV_LUT}
+  BlurRegistry[@@IIR_GammaBlurForwardHorizontal32].Add(@GammaBlurForwardHorizontal32_SSE41, [isSSE41]).Name := 'GammaBlurForwardHorizontal32_SSE41';
+  BlurRegistry[@@IIR_GammaBlurBackwardOutput32].Add(@GammaBlurBackwardOutput32_SSE41, [isSSE41]).Name := 'GammaBlurBackwardOutput32_SSE41';
+{$endif IIR_BLUR_DIV_LUT}
+
   BlurRegistry[@@IIR_BlurFilterForward].Add(    @BlurFilterForward_SSE41,
   {$if defined(IIR_USE_DPPS)}
                                                                                         [isSSE41]).Name := 'BlurFilterForward_SSE41';
@@ -1576,9 +3205,9 @@ begin
   BlurRegistry[@@IIR_BlurApplyEdgeCorrection].Add(@BlurApplyEdgeCorrection_SSE41,       [isSSE41]).Name := 'BlurApplyEdgeCorrection_SSE41';
 {$endif IIR_BLUR_EDGE_CORRECTION_SIMD}
 
-  BlurRegistry.RebindAll;
-
 {$ifend}
+
+  BlurRegistry.RebindAll;
 end;
 
 //------------------------------------------------------------------------------
