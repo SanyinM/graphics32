@@ -27,7 +27,8 @@ uses
   Forms,
   TestPolygonIssues in 'TestPolygonIssues.pas',
   TestCanvas32 in 'TestCanvas32.pas',
-  TestPolygonsMT in 'TestPolygonsMT.pas';
+  TestPolygonsMT in 'TestPolygonsMT.pas',
+  TestPolygonsVPR3 in 'TestPolygonsVPR3.pas';
 
 {$R *.RES}
 
