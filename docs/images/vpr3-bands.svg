@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="372" viewBox="0 0 860 372">
+<title>Bands and threads</title>
+<rect x="0.5" y="0.5" width="859" height="371" fill="#ffffff" stroke="#d0d7de" stroke-width="1" rx="6"/>
+<text x="24" y="34" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2328" text-anchor="start" font-weight="bold">Bitmap</text>
+<text x="480" y="34" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2328" text-anchor="start" font-weight="bold">What each band has to do</text>
+<rect x="24" y="54" width="420" height="56" fill="#e3edfe"/>
+<rect x="24" y="110" width="420" height="56" fill="#d5efdb"/>
+<rect x="24" y="166" width="420" height="56" fill="#fdeadd"/>
+<rect x="24" y="222" width="420" height="56" fill="#d5efdb"/>
+<rect x="24" y="278" width="420" height="56" fill="#e3edfe"/>
+<polygon points="224,154 223.56,162.36 222.25,170.63 220.08,178.72 217.08,186.54 213.28,194 208.72,201.02 203.45,207.53 197.53,213.45 191.02,218.72 184,223.28 176.54,227.08 168.72,230.08 160.63,232.25 152.36,233.56 144,234 135.64,233.56 127.37,232.25 119.28,230.08 111.46,227.08 104,223.28 96.98,218.72 90.47,213.45 84.55,207.53 79.28,201.02 74.72,194 70.92,186.54 67.92,178.72 65.75,170.63 64.44,162.36 64,154 64.44,145.64 65.75,137.37 67.92,129.28 70.92,121.46 74.72,114 79.28,106.98 84.55,100.47 90.47,94.55 96.98,89.28 104,84.72 111.46,80.92 119.28,77.92 127.37,75.75 135.64,74.44 144,74 152.36,74.44 160.63,75.75 168.72,77.92 176.54,80.92 184,84.72 191.02,89.28 197.53,94.55 203.45,100.47 208.72,106.98 213.28,114 217.08,121.46 220.08,129.28 222.25,137.37 223.56,145.64" fill="#57606a" fill-opacity="0.35" stroke="#24292f" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="144" y="160" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="18" fill="#1f2328" text-anchor="middle" font-weight="bold">A</text>
+<polygon points="264,124 424,144 404,316 234,269" fill="#57606a" fill-opacity="0.35" stroke="#24292f" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="331.5" y="219.25" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="18" fill="#1f2328" text-anchor="middle" font-weight="bold">B</text>
+<polygon points="84,259 214,259 214,322 84,322" fill="#57606a" fill-opacity="0.35" stroke="#24292f" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="149" y="296.5" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="18" fill="#1f2328" text-anchor="middle" font-weight="bold">C</text>
+<line x1="24" y1="54" x2="444" y2="54" stroke="#656d76" stroke-width="1" stroke-dasharray="5,4"/>
+<line x1="24" y1="110" x2="444" y2="110" stroke="#656d76" stroke-width="1" stroke-dasharray="5,4"/>
+<line x1="24" y1="166" x2="444" y2="166" stroke="#656d76" stroke-width="1" stroke-dasharray="5,4"/>
+<line x1="24" y1="222" x2="444" y2="222" stroke="#656d76" stroke-width="1" stroke-dasharray="5,4"/>
+<line x1="24" y1="278" x2="444" y2="278" stroke="#656d76" stroke-width="1" stroke-dasharray="5,4"/>
+<line x1="24" y1="334" x2="444" y2="334" stroke="#656d76" stroke-width="1" stroke-dasharray="5,4"/>
+<text x="480" y="87" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="start">Band 0</text>
+<rect x="560" y="67" width="30" height="30" fill="#ffffff" stroke="#656d76" stroke-width="1" rx="4"/>
+<text x="575" y="87" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">A</text>
+<rect x="746" y="68" width="88" height="28" fill="#e3edfe" stroke="#2f6feb" stroke-width="1" rx="14"/>
+<text x="790" y="87" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5" fill="#1f2328" text-anchor="middle">Thread 1</text>
+<text x="480" y="143" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="start">Band 1</text>
+<rect x="560" y="123" width="30" height="30" fill="#ffffff" stroke="#656d76" stroke-width="1" rx="4"/>
+<text x="575" y="143" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">A</text>
+<line x1="592" y1="138" x2="605" y2="138" stroke="#656d76" stroke-width="1.5"/>
+<polygon points="610,138 602.8,134.52 602.8,141.48" fill="#656d76"/>
+<rect x="612" y="123" width="30" height="30" fill="#ffffff" stroke="#656d76" stroke-width="1" rx="4"/>
+<text x="627" y="143" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">B</text>
+<rect x="746" y="124" width="88" height="28" fill="#d5efdb" stroke="#3fa45b" stroke-width="1" rx="14"/>
+<text x="790" y="143" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5" fill="#1f2328" text-anchor="middle">Thread 2</text>
+<text x="480" y="199" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="start">Band 2</text>
+<rect x="560" y="179" width="30" height="30" fill="#ffffff" stroke="#656d76" stroke-width="1" rx="4"/>
+<text x="575" y="199" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">A</text>
+<line x1="592" y1="194" x2="605" y2="194" stroke="#656d76" stroke-width="1.5"/>
+<polygon points="610,194 602.8,190.52 602.8,197.48" fill="#656d76"/>
+<rect x="612" y="179" width="30" height="30" fill="#ffffff" stroke="#656d76" stroke-width="1" rx="4"/>
+<text x="627" y="199" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">B</text>
+<rect x="746" y="180" width="88" height="28" fill="#fdeadd" stroke="#c4510a" stroke-width="1" rx="14"/>
+<text x="790" y="199" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5" fill="#1f2328" text-anchor="middle">Thread 3</text>
+<text x="480" y="255" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="start">Band 3</text>
+<rect x="560" y="235" width="30" height="30" fill="#ffffff" stroke="#656d76" stroke-width="1" rx="4"/>
+<text x="575" y="255" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">A</text>
+<line x1="592" y1="250" x2="605" y2="250" stroke="#656d76" stroke-width="1.5"/>
+<polygon points="610,250 602.8,246.52 602.8,253.48" fill="#656d76"/>
+<rect x="612" y="235" width="30" height="30" fill="#ffffff" stroke="#656d76" stroke-width="1" rx="4"/>
+<text x="627" y="255" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">B</text>
+<line x1="644" y1="250" x2="657" y2="250" stroke="#656d76" stroke-width="1.5"/>
+<polygon points="662,250 654.8,246.52 654.8,253.48" fill="#656d76"/>
+<rect x="664" y="235" width="30" height="30" fill="#ffffff" stroke="#656d76" stroke-width="1" rx="4"/>
+<text x="679" y="255" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">C</text>
+<rect x="746" y="236" width="88" height="28" fill="#d5efdb" stroke="#3fa45b" stroke-width="1" rx="14"/>
+<text x="790" y="255" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5" fill="#1f2328" text-anchor="middle">Thread 2</text>
+<text x="480" y="311" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="start">Band 4</text>
+<rect x="560" y="291" width="30" height="30" fill="#ffffff" stroke="#656d76" stroke-width="1" rx="4"/>
+<text x="575" y="311" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">B</text>
+<line x1="592" y1="306" x2="605" y2="306" stroke="#656d76" stroke-width="1.5"/>
+<polygon points="610,306 602.8,302.52 602.8,309.48" fill="#656d76"/>
+<rect x="612" y="291" width="30" height="30" fill="#ffffff" stroke="#656d76" stroke-width="1" rx="4"/>
+<text x="627" y="311" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">C</text>
+<rect x="746" y="292" width="88" height="28" fill="#e3edfe" stroke="#2f6feb" stroke-width="1" rx="14"/>
+<text x="790" y="311" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5" fill="#1f2328" text-anchor="middle">Thread 1</text>
+<text x="24" y="356" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5" fill="#656d76" text-anchor="start">A thread takes the next free band when it is done. The polygons of a band are rendered in drawing order.</text>
+</svg>
