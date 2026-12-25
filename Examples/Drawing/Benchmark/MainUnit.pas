@@ -135,6 +135,7 @@ uses
   GR32_Polygons.MT,
   GR32_Polygons.GDI,
 {$ifndef FPC}
+  GR32_Polygons.VPR3,
   GR32_Polygons.GDIPlus,
   GR32_Polygons.Direct2D,
 {$ifdef TEST_BLEND2D}
@@ -752,6 +753,12 @@ initialization
   UnregisterPolygonRenderer(TPolygonRenderer32LCD2);
   UnregisterPolygonRenderer(TPolygonRenderer32LCDMT);
   UnregisterPolygonRenderer(TPolygonRenderer32LCD2MT);
+{$ifndef FPC}
+  UnregisterPolygonRenderer(TPolygonRenderer32VPR3LCD);
+  UnregisterPolygonRenderer(TPolygonRenderer32VPR3LCD2);
+  UnregisterPolygonRenderer(TPolygonRenderer32VPR3LCDMT);
+  UnregisterPolygonRenderer(TPolygonRenderer32VPR3LCD2MT);
+{$endif}
 {$ifend}
 
   RegisterTest('Ellipses', EllipseTest);
