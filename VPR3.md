@@ -167,23 +167,23 @@ Don't access the bitmap between `BeginDraw` and `EndDraw` without calling `Flush
 
 The pixels aren't exactly the same. In the tests the difference is at most 3 of 255 levels, in about 0.2 % of the pixels.
 
-**Speed**, relative to VPR and VPRMT. Tests of the Benchmark example, 734 x 353 pixels, Win64, 6 threads for the MT renderers:
+**Speed**, relative to VPR and VPRMT. Tests of the Benchmark example, 734 x 353 pixels, Win64, 6 threads for the MT renderers. Median of four runs, the MT results vary a lot:
 
 | Test | VPR3 | VPR3MT |
 |---|---:|---:|
-| Ellipses | 1.2x | 1.2x |
-| Thin lines | 1.2x | 1.0x |
+| Ellipses | 2.0x | 1.8x |
+| Thin lines | 1.2x | 1.1x |
 | Thick lines | 1.2x | 1.1x |
-| Text | 1.8x | 3.1x |
+| Text | 1.8x | 2.7x |
 
 **Memory**, peak in KB, 1920 x 1080 pixels, Win64:
 
 | Scene | VPR | VPR3 | VPRMT | VPR3MT |
 |---|---:|---:|---:|---:|
-| 1 large circle | 61 | 226 | 315 | 1166 |
-| 1 polygon, 1000 random points | 5687 | 360 | 5997 | 1938 |
-| 100 ellipses | 59 | 395 | 3474 | 2419 |
-| 100 texts | 415 | 249 | 14936 | 7521 |
+| 1 large circle | 65 | 226 | 338 | 1165 |
+| 1 polygon, 1000 random points | 5687 | 360 | 5996 | 1874 |
+| 100 ellipses | 63 | 395 | 3758 | 2419 |
+| 100 texts | 415 | 249 | 15191 | 7578 |
 
 ## Good to know
 
