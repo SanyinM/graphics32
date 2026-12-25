@@ -48,6 +48,12 @@ type
   TRenderSpanEvent = procedure(const Span: TValueSpan; DstY: Integer) of object;
   TRenderSpanProc = procedure(Data: Pointer; const Span: TValueSpan; DstY: Integer);
 
+  // Optional callback. Renders the pixels [X1..X2] which are all completely
+  // inside the polygon(s) and have the same, non-zero, winding number.
+  // Only used by GR32_VPR3.
+  TRenderSolidEvent = procedure(X1, X2, DstY: Integer; Winding: Integer) of object;
+  TRenderSolidProc = procedure(Data: Pointer; X1, X2, DstY: Integer; Winding: Integer);
+
 //------------------------------------------------------------------------------
 //
 //      RenderPolyPolygon / RenderPolygon
