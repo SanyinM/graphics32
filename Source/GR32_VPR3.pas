@@ -1794,6 +1794,7 @@ end;
 procedure SumBlocks_Pas(Src, Dst: PSingleArray; Map: PByte; Count: Integer; Sum: Single);
 var
   i: Integer;
+  A, B, C, D: Single;
 begin
   (*
   ** One edge down and one up:
@@ -1806,12 +1807,34 @@ begin
   *)
 
   FillChar(Map^, Count, 0);
+
+  (*
   for i := 0 to Count * BlockSize - 1 do
   begin
     Sum := Sum + Src[i];
     Src[i] := 0;
     Dst[i] := Sum;
   end;
+  *)
+
+  // Sum four pixels first, then add the coverage to the left of them. Faster than
+  // Sum := Sum + Src[i], where each pixel has to wait for the one before.
+  i := 0;
+  while (i < Count * BlockSize) do
+  begin
+    A := Src[i];
+    B := A + Src[i + 1];
+    C := B + Src[i + 2];
+    D := C + Src[i + 3];
+    Dst[i] := Sum + A;
+    Dst[i + 1] := Sum + B;
+    Dst[i + 2] := Sum + C;
+    Sum := Sum + D;
+    Dst[i + 3] := Sum;
+    Inc(i, 4);
+  end;
+
+  FillChar(Src^, Count * BlockSize * SizeOf(Single), 0);
 end;
 
 {$if defined(VPR3_SSE2)}
@@ -1910,8 +1933,11 @@ end;
 //
 //------------------------------------------------------------------------------
 function FindVisible_Pas(Values: PSingleArray): Integer;
+const
+  // $3A800000 = MinCoverage (1/1024) as Single. Anything from there on sets bit 31.
+  Bias = Cardinal($80000000 - $3A800000);
 var
-  i: Integer;
+  Bits: PCardinalArray;
 begin
   (*
   ** Left side of a shape:
@@ -1923,11 +1949,25 @@ begin
   ** Result = $E0, FirstBit[$E0] = 5, LastBit[$E0] = 7
   *)
 
-  Result := 0;
-  for i := 0 to BlockSize - 1 do
-    if (Abs(Values[i]) >= MinCoverage) then
-      Result := Result or (1 shl i);
+  //  Result := 0;
+  //  for i := 0 to BlockSize - 1 do
+  //    if (Abs(Values[i]) >= MinCoverage) then
+  //      Result := Result or (1 shl i);
+
+  // Faster than loop:
+  // Same as Abs(Values[i]) >= MinCoverage. Positive floats sort like integers.
+  Bits := PCardinalArray(Values);
+  Result := Integer(
+    (((Bits[0] and $7FFFFFFF) + Bias) shr 31) or
+    (((Bits[1] and $7FFFFFFF) + Bias) shr 31 shl 1) or
+    (((Bits[2] and $7FFFFFFF) + Bias) shr 31 shl 2) or
+    (((Bits[3] and $7FFFFFFF) + Bias) shr 31 shl 3) or
+    (((Bits[4] and $7FFFFFFF) + Bias) shr 31 shl 4) or
+    (((Bits[5] and $7FFFFFFF) + Bias) shr 31 shl 5) or
+    (((Bits[6] and $7FFFFFFF) + Bias) shr 31 shl 6) or
+    (((Bits[7] and $7FFFFFFF) + Bias) shr 31 shl 7));
 end;
+
 
 {$if defined(VPR3_SSE2)}
 const
@@ -2597,6 +2637,21 @@ begin
   Target.RenderSpan(Target.Data, Span, Y);
 end;
 
+// The sum of a row should end at zero. With hundreds of overlapping contours the rounding
+// error can be visible, and it would be drawn up to the end of the block. The pixels after
+// the last edge have exactly the same value as the last one.
+procedure ClearRowEnd(Row: PSingleArray; First, Last: Integer);
+var
+  Error: Single;
+begin
+  Error := Row[Last];
+  while (Last >= First) and (Row[Last] = Error) do
+  begin
+    Row[Last] := 0;
+    Dec(Last);
+  end;
+end;
+
 procedure TVPR3Rasterizer.RenderBand(const Polygon: TVPR3Polygon; RowCount: Integer;
   const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSolid: TRenderSolidProc);
 var
@@ -2684,6 +2739,10 @@ begin
 
         First := Next;
       end;
+
+      if (Abs(FRow[Last * BlockSize - 1]) >= MinCoverage) then
+        ClearRowEnd(FRow, SpanStart * BlockSize, Last * BlockSize - 1);
+
       RenderBlocks(Target, SpanStart, Last, Y);
     end;
 
