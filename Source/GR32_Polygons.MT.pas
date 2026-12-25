@@ -178,7 +178,6 @@ type
 
   TPolygonRenderer32VPRMT = class(TPolygonRenderer32VPR, IPolygonRendererBatching)
   private
-    FBatchLevel: Integer;
     FCommands: array of TVPRBatchCommand;
     FCount: Integer;
     FThreadCount: Integer;
@@ -210,9 +209,11 @@ type
     procedure RenderSerial;
     function WaitForFlag(var Flag: Integer): Boolean;
     procedure BuildBands;
+  protected
+    FBatchLevel: Integer;
+    // Run Worker(0..Count-1) in parallel
     procedure RunWorkers(Count: Integer; Worker: TWorkerProc);
     function GetEffectiveThreadCount: Integer;
-  protected
     procedure SetBitmap(const Value: TCustomBitmap32); override;
     // Set the points of a command, and what else depends on the type of renderer
     procedure SetPoints(var Command: TVPRBatchCommand; const Points: TArrayOfArrayOfFloatPoint;
@@ -228,7 +229,7 @@ type
     procedure EndDraw;
 
     // Render the recorded polygons now
-    procedure Flush;
+    procedure Flush; virtual;
 
     procedure PolyPolygonFS(const Points: TArrayOfArrayOfFloatPoint;
       const ClipRect: TFloatRect); override;
