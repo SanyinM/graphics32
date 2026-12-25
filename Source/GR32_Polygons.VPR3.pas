@@ -1,0 +1,948 @@
+unit GR32_Polygons.VPR3;
+
+(* ***** BEGIN LICENSE BLOCK *****
+ * Version: MPL 1.1 or LGPL 2.1 with linking exception
+ *
+ * The contents of this file are subject to the Mozilla Public License Version
+ * 1.1 (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ * http://www.mozilla.org/MPL/
+ *
+ * Software distributed under the License is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
+ * for the specific language governing rights and limitations under the
+ * License.
+ *
+ * Alternatively, the contents of this file may be used under the terms of the
+ * Free Pascal modified version of the GNU Lesser General Public License
+ * Version 2.1 (the "FPC modified LGPL License"), in which case the provisions
+ * of this license are applicable instead of those above.
+ * Please see the file LICENSE.txt for additional information concerning this
+ * license.
+ *
+ * The Original Code is VPR3 Polygon Renderers for Graphics32
+ *
+ * The Initial Developer of the Original Code is
+ * SanyinM <sanyin@live.com>
+ *
+ * Portions created by the Initial Developer are Copyright (C) 2026
+ * the Initial Developer. All Rights Reserved.
+ *
+ * ***** END LICENSE BLOCK ***** *)
+
+interface
+
+{$include GR32.inc}
+
+uses
+  Classes,
+  Math,
+  GR32,
+  GR32_Polygons,
+  GR32_Polygons.MT,
+  GR32_VPR,
+  GR32_VPR3;
+
+//------------------------------------------------------------------------------
+//
+//      TPolygonRenderer32VPR3
+//
+//------------------------------------------------------------------------------
+// Drop-in replacement for TPolygonRenderer32VPR, using GR32_VPR3.
+//
+// The pixels can differ slightly from TPolygonRenderer32VPR. The coverage is more
+// accurate, and rounded to nearest instead of down.
+//
+// The buffers are kept, so don't create a new renderer for each polygon.
+//
+// Polygons with NaN or infinite coordinates are ignored.
+//------------------------------------------------------------------------------
+type
+  TPolygonRenderer32VPR3 = class(TPolygonRenderer32VPR)
+  private
+    FRasterizer: TVPR3Rasterizer;
+    FPolygons: TVPR3PolygonList;
+    procedure RenderSolid(X1, X2, DstY: Integer; Winding: Integer);
+    function GetRenderSolid: TRenderSolidEvent;
+  protected
+    // False = nothing to render
+    function AddPolygon(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect;
+      out Polygon: TVPR3Polygon): Boolean; virtual;
+    // For Bitmap.Changed
+    function GetChangedRect(const Polygon: TVPR3Polygon): TRect; virtual;
+
+    property Polygons: TVPR3PolygonList read FPolygons;
+  public
+    constructor Create; overload; override;
+    destructor Destroy; override;
+
+    procedure PolyPolygonFS(const Points: TArrayOfArrayOfFloatPoint;
+      const ClipRect: TFloatRect); override;
+  end;
+
+//------------------------------------------------------------------------------
+//
+//      TPolygonRenderer32VPR3LCD
+//
+//------------------------------------------------------------------------------
+// VPR3 versions of TPolygonRenderer32LCD and TPolygonRenderer32LCD2. Filler and
+// CombineMode are ignored there too.
+//------------------------------------------------------------------------------
+type
+  TPolygonRenderer32VPR3LCD = class(TPolygonRenderer32VPR3)
+  private
+    FClipLeft: Integer;                 // Only draw FClipLeft..FClipRight-1
+    FClipRight: Integer;
+  protected
+    class function SoftFilter: Boolean; virtual;
+    function AddPolygon(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect;
+      out Polygon: TVPR3Polygon): Boolean; override;
+    function GetChangedRect(const Polygon: TVPR3Polygon): TRect; override;
+    procedure RenderSpan(const Span: TValueSpan; DstY: Integer); override;
+    function GetRenderSpan: TRenderSpanEvent; override;
+  end;
+
+  TPolygonRenderer32VPR3LCD2 = class(TPolygonRenderer32VPR3LCD)
+  protected
+    class function SoftFilter: Boolean; override;
+  end;
+
+//------------------------------------------------------------------------------
+//
+//      TPolygonRenderer32VPR3MT
+//
+//------------------------------------------------------------------------------
+// Multi-threaded TPolygonRenderer32VPR3. Same pixels.
+//
+// BeginDraw/EndDraw work like in TPolygonRenderer32VPRMT, with the same
+// restrictions: The polygons are recorded, and rendered by EndDraw or Flush.
+// Without them each polygon is a batch of its own, which still helps if it's large.
+//
+//   1) The bitmap is split into horizontal bands. A thread takes one band at a
+//      time, so no two threads write to the same row.
+//
+//   2) Inside a band the polygons are rendered in drawing order. Each thread has
+//      its own rasterizer and only adds the edges inside the band. Nothing to
+//      prepare, nothing to wait for.
+//
+//   3) If a polygon has many edges, the first thread that gets to it sorts them
+//      into bands. The others use the lists once they are ready.
+//------------------------------------------------------------------------------
+type
+  TRoundingModes = record
+    FPU: TRoundingMode;
+    SSE: TRoundingMode;                 // x86 only
+  end;
+
+  PVPR3Command = ^TVPR3Command;
+  TVPR3Command = record
+    Polygon: TVPR3Polygon;
+    Color: TColor32;
+    FillProc: TFillProc;
+    Filler: TCustomPolygonFiller;
+    CombineMode: TCombineMode;
+    RenderSpan: TRenderSpanProc;
+    RenderSolid: TRenderSolidProc;      // nil if not supported
+    BandState: Integer;                 // See PrepareBands
+    // LCD only
+    FillMode: TPolyFillMode;
+    ClipLeft, ClipRight: Integer;
+  end;
+
+  // One per thread
+  TVPR3Worker = class
+  private
+    FRasterizer: TVPR3Rasterizer;
+    FBitmap: TCustomBitmap32;
+    FCommand: PVPR3Command;             // Current command
+    FAlphaValues: PColor32Array;
+    FAlphaCapacity: Integer;
+{$HINTS OFF}
+    FPadding: array[0..63] of Byte;     // False sharing
+{$HINTS ON}
+    function GetAlphaBuffer(Count: Integer): PColor32Array;
+  public
+    constructor Create;
+    destructor Destroy; override;
+  end;
+
+  TPolygonRenderer32VPR3MT = class(TPolygonRenderer32VPRMT)
+  private
+    FPolygons: TVPR3PolygonList;
+    FCommands: array of TVPR3Command;
+    FCount: Integer;
+    FWork: Double;                      // Estimate, in pixels
+    FChangedRect: TRect;                // For Bitmap.Changed after the batch
+    FWorkers: array of TVPR3Worker;
+    // Flush state
+    FBandSize: Integer;                 // Band height used by this flush
+    FBandTop: Integer;                  // First row of the first band
+    FBandCount: Integer;
+    FBandStart: array of Integer;       // Band i: FBandItems[FBandStart[i]..FBandStart[i+1]-1]
+    FBandItems: array of Integer;       // Command indices, in drawing order
+    FNextBand: Integer;                 // Next band to render
+    FRounding: TRoundingModes;          // From the thread that called Flush
+
+    procedure AddCommand(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect);
+    procedure BuildBands;
+    procedure RenderBands(Index: Integer);
+    procedure RenderSerial;
+    procedure RenderBatch;
+  protected
+    // Adds the polygon to Polygons and sets the callbacks. False = nothing to render.
+    function AddPolygon(var Command: TVPR3Command; const Points: TArrayOfArrayOfFloatPoint;
+      const ClipRect: TFloatRect): Boolean; virtual;
+    // For Bitmap.Changed
+    function GetChangedRect(const Command: TVPR3Command): TRect; virtual;
+
+    property Polygons: TVPR3PolygonList read FPolygons;
+  public
+    constructor Create; override;
+    destructor Destroy; override;
+
+    procedure Flush; override;
+
+    procedure PolyPolygonFS(const Points: TArrayOfArrayOfFloatPoint;
+      const ClipRect: TFloatRect); override;
+  end;
+
+  TPolygonRenderer32VPR3LCDMT = class(TPolygonRenderer32VPR3MT)
+  protected
+    function AddPolygon(var Command: TVPR3Command; const Points: TArrayOfArrayOfFloatPoint;
+      const ClipRect: TFloatRect): Boolean; override;
+    function GetChangedRect(const Command: TVPR3Command): TRect; override;
+  end;
+
+  TPolygonRenderer32VPR3LCD2MT = class(TPolygonRenderer32VPR3LCDMT)
+  protected
+    function AddPolygon(var Command: TVPR3Command; const Points: TArrayOfArrayOfFloatPoint;
+      const ClipRect: TFloatRect): Boolean; override;
+  end;
+
+
+//------------------------------------------------------------------------------
+//------------------------------------------------------------------------------
+//------------------------------------------------------------------------------
+
+implementation
+
+uses
+  Types,
+  GR32_Blend,
+  GR32_LowLevel;
+
+type
+  TBitmap32Access = class(TCustomBitmap32);
+
+const
+  // Default value of MinParallelPixels
+  DefaultMinParallelPixels = 32768;
+
+  // Rough costs, 1 = a solid pixel
+  PointWeight = 64;                     // A vertex
+  RowWeight = 64;                       // A row
+  CostlyPixelWeight = 4;                // A pixel with a filler or cmMerge
+
+  // Values of TVPR3Command.BandState
+  bsNone = 0;                           // Too small, no lists
+  bsNeeded = 1;
+  bsBuilding = 2;
+  bsReady = 3;
+
+//------------------------------------------------------------------------------
+
+// Returns the old value
+function AtomicAdd(var Target: Integer; Increment: Integer): Integer; {$IFDEF USEINLINING} inline; {$ENDIF}
+begin
+{$if defined(FPC)}
+  Result := InterlockedExchangeAdd(Target, Increment);
+{$else}
+  Result := AtomicIncrement(Target, Increment) - Increment;
+{$ifend}
+end;
+
+// False if the value isn't OldValue
+function AtomicReplace(var Target: Integer; OldValue, NewValue: Integer): Boolean; {$IFDEF USEINLINING} inline; {$ENDIF}
+begin
+{$if defined(FPC)}
+  Result := (InterlockedCompareExchange(Target, NewValue, OldValue) = OldValue);
+{$else}
+  Result := (AtomicCmpExchange(Target, NewValue, OldValue) = OldValue);
+{$ifend}
+end;
+
+//------------------------------------------------------------------------------
+
+{$if defined(TARGET_x86) and (not defined(FPC))}
+  {$define SEPARATE_SSE_ROUNDING}
+  {$WARN SYMBOL_PLATFORM OFF} // GetSSERoundMode
+{$ifend}
+
+function GetRoundingModes: TRoundingModes;
+begin
+  Result.FPU := GetRoundMode;
+{$if defined(SEPARATE_SSE_ROUNDING)}
+  Result.SSE := GetSSERoundMode;
+{$else}
+  Result.SSE := Result.FPU;
+{$ifend}
+end;
+
+// All threads must round the same way, or the pixels depend on the thread. A thread can
+// start with the wrong mode because SetRoundMode (used by GR32_VPR) also changes the
+// default for new threads. No need to restore it, the old mode was the wrong one.
+procedure SetRoundingModes(const Modes: TRoundingModes);
+begin
+  if (GetRoundMode <> Modes.FPU) then
+    SetRoundMode(Modes.FPU);
+{$if defined(SEPARATE_SSE_ROUNDING)}
+  if (GetSSERoundMode <> Modes.SSE) then
+    SetSSERoundMode(Modes.SSE);
+{$ifend}
+end;
+
+//------------------------------------------------------------------------------
+
+function ComparePointers(A, B: Pointer): Integer;
+begin
+  if (NativeUInt(A) < NativeUInt(B)) then
+    Result := -1
+  else
+  if (NativeUInt(A) > NativeUInt(B)) then
+    Result := 1
+  else
+    Result := 0;
+end;
+
+//------------------------------------------------------------------------------
+
+// Three values per pixel, and the filter adds a pixel on both sides
+function GetChangedRectLCD(const Polygon: TVPR3Polygon; ClipLeft, ClipRight: Integer): TRect;
+begin
+  Result.Left := Max(Floor(Polygon.Left / 3) - 1, ClipLeft);
+  Result.Right := Min(Ceil((Polygon.Left + Polygon.Width) / 3) + 1, ClipRight);
+  Result.Top := Polygon.Top;
+  Result.Bottom := Polygon.Top + Polygon.Height;
+end;
+
+
+//------------------------------------------------------------------------------
+//
+//      TPolygonRenderer32VPR3
+//
+//------------------------------------------------------------------------------
+constructor TPolygonRenderer32VPR3.Create;
+begin
+  inherited Create;
+  FRasterizer := TVPR3Rasterizer.Create;
+  FPolygons := TVPR3PolygonList.Create;
+end;
+
+destructor TPolygonRenderer32VPR3.Destroy;
+begin
+  FRasterizer.Free;
+  FPolygons.Free;
+  inherited;
+end;
+
+//------------------------------------------------------------------------------
+
+function TPolygonRenderer32VPR3.AddPolygon(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect;
+  out Polygon: TVPR3Polygon): Boolean;
+begin
+  Result := FPolygons.Add(Points, ClipRect, Polygon);
+end;
+
+function TPolygonRenderer32VPR3.GetChangedRect(const Polygon: TVPR3Polygon): TRect;
+begin
+  Result.Left := Polygon.Left;
+  Result.Top := Polygon.Top;
+  Result.Right := Polygon.Left + Polygon.Width;
+  Result.Bottom := Polygon.Top + Polygon.Height;
+end;
+
+//------------------------------------------------------------------------------
+
+procedure TPolygonRenderer32VPR3.RenderSolid(X1, X2, DstY: Integer; Winding: Integer);
+var
+  Coverage: Single;
+  AlphaValue: TColor32;
+begin
+  // Same coverage = same color
+  Coverage := Winding;
+  FillProc(@Coverage, @AlphaValue, 1, Color);
+  BlendMems(AlphaValue, @Bitmap.ScanLine[DstY][X1], X2 - X1 + 1);
+end;
+
+function TPolygonRenderer32VPR3.GetRenderSolid: TRenderSolidEvent;
+var
+  RenderSpanEvent: TRenderSpanEvent;
+begin
+  // Don't bypass RenderSpan if a descendant has overridden it
+  RenderSpanEvent := GetRenderSpan();
+  if (TMethod(RenderSpanEvent).Code = @TPolygonRenderer32VPR.RenderSpan) and (Bitmap.CombineMode = cmBlend) then
+    Result := RenderSolid
+  else
+    Result := nil;
+end;
+
+//------------------------------------------------------------------------------
+
+procedure TPolygonRenderer32VPR3.PolyPolygonFS(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect);
+var
+  Polygon: TVPR3Polygon;
+  RenderSpanEvent: TRenderSpanEvent;
+  RenderSolidEvent: TRenderSolidEvent;
+begin
+  FPolygons.Clear;
+  if (not AddPolygon(Points, ClipRect, Polygon)) then
+    Exit;
+
+  if (not Bitmap.MeasuringMode) then
+  begin
+    UpdateFillProc;
+    RenderSpanEvent := GetRenderSpan();
+    RenderSolidEvent := GetRenderSolid();
+
+    if (Filler <> nil) then
+      Filler.BeginRendering;
+    try
+
+      // Method = procedure with Self as the first parameter
+      FRasterizer.RenderPolygon(FPolygons, Polygon,
+        TRenderSpanProc(TMethod(RenderSpanEvent).Code), TMethod(RenderSpanEvent).Data,
+        TRenderSolidProc(TMethod(RenderSolidEvent).Code));
+
+    finally
+      if (Filler <> nil) then
+        Filler.EndRendering;
+    end;
+  end;
+
+{$IFDEF CHANGENOTIFICATIONS}
+  if (TBitmap32Access(Bitmap).LockUpdateCount = 0) and
+    ((Bitmap.MeasuringMode) or (TBitmap32Access(Bitmap).UpdateCount = 0)) then
+    Bitmap.Changed(GetChangedRect(Polygon));
+{$ENDIF}
+end;
+
+
+//------------------------------------------------------------------------------
+//
+//      TPolygonRenderer32VPR3LCD
+//
+//------------------------------------------------------------------------------
+class function TPolygonRenderer32VPR3LCD.SoftFilter: Boolean;
+begin
+  Result := False;
+end;
+
+function TPolygonRenderer32VPR3LCD.AddPolygon(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect;
+  out Polygon: TVPR3Polygon): Boolean;
+begin
+  Result := Polygons.Add(Points, GetClipRectLCD(ClipRect, Bitmap.Width, FClipLeft, FClipRight), Polygon, 3);
+end;
+
+function TPolygonRenderer32VPR3LCD.GetChangedRect(const Polygon: TVPR3Polygon): TRect;
+begin
+  Result := GetChangedRectLCD(Polygon, FClipLeft, FClipRight);
+end;
+
+function TPolygonRenderer32VPR3LCD.GetRenderSpan: TRenderSpanEvent;
+begin
+  Result := RenderSpan;
+end;
+
+procedure TPolygonRenderer32VPR3LCD.RenderSpan(const Span: TValueSpan; DstY: Integer);
+begin
+  RenderSpanLCD(Span, PColor32Array(Bitmap.ScanLine[DstY]),
+    GetAlphaBuffer(Span.HighX - Span.LowX + 1 + LCDWeightPadding),
+    Color, FillMode, SoftFilter, FClipLeft, FClipRight);
+end;
+
+//------------------------------------------------------------------------------
+
+class function TPolygonRenderer32VPR3LCD2.SoftFilter: Boolean;
+begin
+  Result := True;
+end;
+
+
+//------------------------------------------------------------------------------
+//
+//      TVPR3Worker
+//
+//------------------------------------------------------------------------------
+constructor TVPR3Worker.Create;
+begin
+  inherited Create;
+  FRasterizer := TVPR3Rasterizer.Create;
+end;
+
+destructor TVPR3Worker.Destroy;
+begin
+  FRasterizer.Free;
+  FreeMem(FAlphaValues);
+  inherited;
+end;
+
+function TVPR3Worker.GetAlphaBuffer(Count: Integer): PColor32Array;
+begin
+  if (Count > FAlphaCapacity) then
+  begin
+    FreeMem(FAlphaValues);
+    FAlphaValues := nil;
+    FAlphaCapacity := 0;
+    GetMem(FAlphaValues, Count * SizeOf(TColor32));
+    FAlphaCapacity := Count;
+  end;
+  Result := FAlphaValues;
+end;
+
+//------------------------------------------------------------------------------
+
+// RenderSpan, FillSpan and RenderSolid of TPolygonRenderer32VPR, but with the recorded
+// values. Data = TVPR3Worker.
+procedure WorkerRenderSpan(Data: Pointer; const Span: TValueSpan; DstY: Integer);
+var
+  Worker: TVPR3Worker absolute Data;
+  Command: PVPR3Command;
+  Count: Integer;
+  AlphaValues: PColor32Array;
+  Dst: PColor32;
+begin
+  Command := Worker.FCommand;
+  Count := Span.HighX - Span.LowX + 1;
+  Dst := @Worker.FBitmap.ScanLine[DstY][Span.LowX];
+
+  AlphaValues := Worker.GetAlphaBuffer(Count);
+  Command.FillProc(Span.Values, AlphaValues, Count, Command.Color);
+
+  if (Command.Filler <> nil) then
+    Command.Filler.FillLine(Dst, Span.LowX, DstY, Count, PColor32(AlphaValues), Command.CombineMode)
+  else
+  if (Command.CombineMode = cmMerge) then
+    MergeLine(PColor32(AlphaValues), Dst, Count)
+  else
+    BlendLine(PColor32(AlphaValues), Dst, Count);
+end;
+
+procedure WorkerRenderSolid(Data: Pointer; X1, X2, DstY: Integer; Winding: Integer);
+var
+  Worker: TVPR3Worker absolute Data;
+  Coverage: Single;
+  AlphaValue: TColor32;
+begin
+  Coverage := Winding;
+  Worker.FCommand.FillProc(@Coverage, @AlphaValue, 1, Worker.FCommand.Color);
+  BlendMems(AlphaValue, @Worker.FBitmap.ScanLine[DstY][X1], X2 - X1 + 1);
+end;
+
+procedure DoRenderSpanLCD(Worker: TVPR3Worker; const Span: TValueSpan; DstY: Integer; Soft: Boolean);
+var
+  Command: PVPR3Command;
+  Count: Integer;
+begin
+  Command := Worker.FCommand;
+  // Bytes to TColor32s
+  Count := (Span.HighX - Span.LowX + 1 + LCDWeightPadding) div SizeOf(TColor32) + 1;
+  RenderSpanLCD(Span, PColor32Array(Worker.FBitmap.ScanLine[DstY]), Worker.GetAlphaBuffer(Count),
+    Command.Color, Command.FillMode, Soft, Command.ClipLeft, Command.ClipRight);
+end;
+
+procedure WorkerRenderSpanLCD(Data: Pointer; const Span: TValueSpan; DstY: Integer);
+begin
+  DoRenderSpanLCD(TVPR3Worker(Data), Span, DstY, False);
+end;
+
+procedure WorkerRenderSpanLCD2(Data: Pointer; const Span: TValueSpan; DstY: Integer);
+begin
+  DoRenderSpanLCD(TVPR3Worker(Data), Span, DstY, True);
+end;
+
+
+//------------------------------------------------------------------------------
+//
+//      TPolygonRenderer32VPR3MT
+//
+//------------------------------------------------------------------------------
+constructor TPolygonRenderer32VPR3MT.Create;
+begin
+  inherited Create;
+  BandHeight := VPR3BandHeight;
+  FPolygons := TVPR3PolygonList.Create;
+end;
+
+destructor TPolygonRenderer32VPR3MT.Destroy;
+var
+  i: Integer;
+begin
+  try
+    Flush;
+  finally
+    for i := 0 to High(FWorkers) do
+      FWorkers[i].Free;
+    FWorkers := nil;
+    FPolygons.Free;
+    inherited;
+  end;
+end;
+
+//------------------------------------------------------------------------------
+
+function TPolygonRenderer32VPR3MT.AddPolygon(var Command: TVPR3Command; const Points: TArrayOfArrayOfFloatPoint;
+  const ClipRect: TFloatRect): Boolean;
+begin
+  Command.RenderSpan := WorkerRenderSpan;
+  if (Command.Filler = nil) and (Command.CombineMode = cmBlend) then
+    Command.RenderSolid := WorkerRenderSolid
+  else
+    Command.RenderSolid := nil;
+
+  Result := FPolygons.Add(Points, ClipRect, Command.Polygon);
+end;
+
+function TPolygonRenderer32VPR3MT.GetChangedRect(const Command: TVPR3Command): TRect;
+begin
+  Result.Left := Command.Polygon.Left;
+  Result.Top := Command.Polygon.Top;
+  Result.Right := Command.Polygon.Left + Command.Polygon.Width;
+  Result.Bottom := Command.Polygon.Top + Command.Polygon.Height;
+end;
+
+//------------------------------------------------------------------------------
+
+procedure TPolygonRenderer32VPR3MT.AddCommand(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect);
+var
+  Command: PVPR3Command;
+  R: TRect;
+  Area: Double;
+begin
+  if (FCount = Length(FCommands)) then
+    SetLength(FCommands, Max(64, FCount * 2));
+  Command := @FCommands[FCount];
+
+  UpdateFillProc;
+  Command.FillProc := FillProc;
+  Command.Color := Color;
+  Command.Filler := Filler;
+  Command.CombineMode := Bitmap.CombineMode;
+  Command.FillMode := FillMode;
+  if (not AddPolygon(Command^, Points, ClipRect)) then
+    Exit;
+
+{$IFDEF CHANGENOTIFICATIONS}
+  // Check the update state now, but notify only once, after the batch
+  if (TBitmap32Access(Bitmap).LockUpdateCount = 0) and
+    ((Bitmap.MeasuringMode) or (TBitmap32Access(Bitmap).UpdateCount = 0)) then
+  begin
+    R := GetChangedRect(Command^);
+    if (Bitmap.MeasuringMode) then
+      Bitmap.Changed(R)
+    else
+    if (FChangedRect.Left >= FChangedRect.Right) then
+      FChangedRect := R
+    else
+      GR32.UnionRect(FChangedRect, FChangedRect, R);
+  end;
+{$ENDIF}
+
+  // Measuring only
+  if (Bitmap.MeasuringMode) then
+  begin
+    FPolygons.Remove(Command.Polygon);
+    Exit;
+  end;
+
+  if (TVPR3Rasterizer.NeedsBands(Command.Polygon)) then
+    Command.BandState := bsNeeded
+  else
+    Command.BandState := bsNone;
+
+  // Guess: Half of the bounding box is covered
+  Area := 0.5 * Command.Polygon.Width * Command.Polygon.Height;
+  if (not Assigned(Command.RenderSolid)) then
+    Area := Area * CostlyPixelWeight;
+  FWork := FWork + PointWeight * Command.Polygon.PointCount + RowWeight * Command.Polygon.Height + Area;
+
+  Inc(FCount);
+end;
+
+//------------------------------------------------------------------------------
+
+procedure TPolygonRenderer32VPR3MT.PolyPolygonFS(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect);
+begin
+  AddCommand(Points, ClipRect);
+
+  // No BeginDraw: Batch of one
+  if (FBatchLevel = 0) or (FCount >= MaxBatchSize) or
+    ((MaxMemory > 0) and (FPolygons.PointCount div (1024 * 1024 div SizeOf(TFloatPoint)) >= MaxMemory)) then
+    Flush;
+end;
+
+//------------------------------------------------------------------------------
+
+// List the commands of each band
+procedure TPolygonRenderer32VPR3MT.BuildBands;
+var
+  i, Band, Top, Bottom: Integer;
+  FirstBand, LastBand: Integer;
+begin
+  // The edge lists use bands of VPR3BandHeight rows, aligned to VPR3BandHeight. Ours must
+  // fit inside those.
+  FBandSize := VPR3BandHeight;
+  while (FBandSize > BandHeight) and (FBandSize > 1) do
+    FBandSize := FBandSize div 2;
+
+  Top := MaxInt;
+  Bottom := -MaxInt;
+  for i := 0 to FCount - 1 do
+  begin
+    Top := Min(Top, FCommands[i].Polygon.Top);
+    Bottom := Max(Bottom, FCommands[i].Polygon.Top + FCommands[i].Polygon.Height);
+  end;
+  FBandTop := Top and (not (VPR3BandHeight - 1));
+  FBandCount := (Bottom - FBandTop + FBandSize - 1) div FBandSize;
+
+  // Counting sort, keeps the drawing order. Count in FBandStart[Band + 2], insert at
+  // FBandStart[Band + 1], which ends up as the start of the next band.
+  if (Length(FBandStart) < FBandCount + 2) then
+    SetLength(FBandStart, FBandCount + 2);
+  FillLongWord(FBandStart[0], FBandCount + 2, 0);
+
+  for i := 0 to FCount - 1 do
+  begin
+    FirstBand := (FCommands[i].Polygon.Top - FBandTop) div FBandSize;
+    LastBand := (FCommands[i].Polygon.Top + FCommands[i].Polygon.Height - 1 - FBandTop) div FBandSize;
+    for Band := FirstBand to LastBand do
+      Inc(FBandStart[Band + 2]);
+  end;
+
+  for Band := 2 to FBandCount + 1 do
+    Inc(FBandStart[Band], FBandStart[Band - 1]);
+
+  if (Length(FBandItems) < FBandStart[FBandCount + 1]) then
+    SetLength(FBandItems, FBandStart[FBandCount + 1]);
+
+  for i := 0 to FCount - 1 do
+  begin
+    FirstBand := (FCommands[i].Polygon.Top - FBandTop) div FBandSize;
+    LastBand := (FCommands[i].Polygon.Top + FCommands[i].Polygon.Height - 1 - FBandTop) div FBandSize;
+    for Band := FirstBand to LastBand do
+    begin
+      FBandItems[FBandStart[Band + 1]] := i;
+      Inc(FBandStart[Band + 1]);
+    end;
+  end;
+end;
+
+//------------------------------------------------------------------------------
+
+// True if the edge lists can be used. The first thread makes them, until then the others
+// just go through all the edges.
+function PrepareBands(Rasterizer: TVPR3Rasterizer; Polygons: TVPR3PolygonList; Command: PVPR3Command): Boolean;
+begin
+  if (Command.BandState = bsNone) then
+    Result := False
+  else
+  if (AtomicReplace(Command.BandState, bsNeeded, bsBuilding)) then
+  begin
+    Rasterizer.BuildBands(Polygons, Command.Polygon, Command.Polygon.Top and (not (VPR3BandHeight - 1)));
+    AtomicReplace(Command.BandState, bsBuilding, bsReady);
+    Result := True;
+  end else
+    // Memory barrier too
+    Result := AtomicReplace(Command.BandState, bsReady, bsReady);
+end;
+
+// Runs in all threads, until there are no more bands
+procedure TPolygonRenderer32VPR3MT.RenderBands(Index: Integer);
+var
+  Worker: TVPR3Worker;
+  Command: PVPR3Command;
+  Band, i, Y: Integer;
+  UseBands: Boolean;
+begin
+  SetRoundingModes(FRounding);
+  Worker := FWorkers[Index];
+
+  Band := AtomicAdd(FNextBand, 1);
+  while (Band < FBandCount) do
+  begin
+    Y := FBandTop + Band * FBandSize;
+    for i := FBandStart[Band] to FBandStart[Band + 1] - 1 do
+    begin
+      Command := @FCommands[FBandItems[i]];
+      Worker.FCommand := Command;
+      UseBands := PrepareBands(Worker.FRasterizer, FPolygons, Command);
+      Worker.FRasterizer.RenderRows(FPolygons, Command.Polygon, UseBands, Y, Y + FBandSize - 1,
+        Command.RenderSpan, Worker, Command.RenderSolid);
+    end;
+    Band := AtomicAdd(FNextBand, 1);
+  end;
+end;
+
+// Single thread, one polygon at a time
+procedure TPolygonRenderer32VPR3MT.RenderSerial;
+var
+  Worker: TVPR3Worker;
+  Command: PVPR3Command;
+  i: Integer;
+begin
+  Worker := FWorkers[0];
+  for i := 0 to FCount - 1 do
+  begin
+    Command := @FCommands[i];
+    Worker.FCommand := Command;
+    Worker.FRasterizer.RenderPolygon(FPolygons, Command.Polygon, Command.RenderSpan, Worker, Command.RenderSolid);
+  end;
+end;
+
+//------------------------------------------------------------------------------
+
+procedure TPolygonRenderer32VPR3MT.RenderBatch;
+var
+  i, ThreadCount: Integer;
+  Threshold: Integer;
+begin
+  // Not worth it for small batches
+  ThreadCount := GetEffectiveThreadCount;
+  Threshold := MinParallelPixels;
+  if (Threshold < 0) then
+    Threshold := DefaultMinParallelPixels;
+  if (FWork < Threshold) then
+    ThreadCount := 1;
+
+  if (ThreadCount > 1) then
+  begin
+    BuildBands;
+    ThreadCount := Min(ThreadCount, FBandCount);
+  end;
+
+  // Workers are kept between batches
+  i := Length(FWorkers);
+  if (i < ThreadCount) then
+    SetLength(FWorkers, ThreadCount);
+  while (i < ThreadCount) do
+  begin
+    FWorkers[i] := TVPR3Worker.Create;
+    Inc(i);
+  end;
+  for i := 0 to ThreadCount - 1 do
+    FWorkers[i].FBitmap := Bitmap;
+
+  if (ThreadCount > 1) then
+  begin
+    FNextBand := 0;
+    FRounding := GetRoundingModes;
+    try
+      RunWorkers(ThreadCount, RenderBands);
+    finally
+      for i := 0 to ThreadCount - 1 do
+        FWorkers[i].FRasterizer.ReleaseBands;
+    end;
+  end else
+    RenderSerial;
+end;
+
+procedure TPolygonRenderer32VPR3MT.Flush;
+var
+  i, Active: Integer;
+  Fillers: TList;
+  R: TRect;
+begin
+  if (FCount = 0) then
+    Exit;
+
+  R := FChangedRect;
+  Fillers := nil;
+  Active := 0;
+  try
+    // Collect the fillers. Usually nil or the same as the previous one.
+    for i := 0 to FCount - 1 do
+      if (FCommands[i].Filler <> nil) and ((i = 0) or (FCommands[i].Filler <> FCommands[i - 1].Filler)) then
+      begin
+        if (Fillers = nil) then
+          Fillers := TList.Create;
+        Fillers.Add(FCommands[i].Filler);
+      end;
+
+    if (Fillers <> nil) then
+    begin
+      Fillers.Sort(ComparePointers);
+      for i := Fillers.Count - 1 downto 1 do
+        if (Fillers[i] = Fillers[i - 1]) then
+          Fillers[i] := nil;
+      Fillers.Pack;
+
+      while (Active < Fillers.Count) do
+      begin
+        TCustomPolygonFiller(Fillers[Active]).BeginRendering;
+        Inc(Active);
+      end;
+    end;
+
+    RenderBatch;
+
+  finally
+    // Reset, also after an exception
+    FCount := 0;
+    FWork := 0;
+    FPolygons.Clear;
+    FillChar(FChangedRect, SizeOf(FChangedRect), 0);
+
+    try
+      for i := 0 to Active - 1 do
+        TCustomPolygonFiller(Fillers[i]).EndRendering;
+    finally
+      Fillers.Free;
+    end;
+  end;
+
+  if (R.Left < R.Right) then
+    Bitmap.Changed(R);
+end;
+
+
+//------------------------------------------------------------------------------
+//
+//      TPolygonRenderer32VPR3LCDMT
+//
+//------------------------------------------------------------------------------
+function TPolygonRenderer32VPR3LCDMT.AddPolygon(var Command: TVPR3Command; const Points: TArrayOfArrayOfFloatPoint;
+  const ClipRect: TFloatRect): Boolean;
+var
+  R: TFloatRect;
+begin
+  Command.Filler := nil;
+  Command.RenderSpan := WorkerRenderSpanLCD;
+  Command.RenderSolid := nil;
+  R := GetClipRectLCD(ClipRect, Bitmap.Width, Command.ClipLeft, Command.ClipRight);
+  Result := Polygons.Add(Points, R, Command.Polygon, 3);
+end;
+
+function TPolygonRenderer32VPR3LCDMT.GetChangedRect(const Command: TVPR3Command): TRect;
+begin
+  Result := GetChangedRectLCD(Command.Polygon, Command.ClipLeft, Command.ClipRight);
+end;
+
+//------------------------------------------------------------------------------
+
+function TPolygonRenderer32VPR3LCD2MT.AddPolygon(var Command: TVPR3Command; const Points: TArrayOfArrayOfFloatPoint;
+  const ClipRect: TFloatRect): Boolean;
+begin
+  Result := inherited AddPolygon(Command, Points, ClipRect);
+  Command.RenderSpan := WorkerRenderSpanLCD2;
+end;
+
+//------------------------------------------------------------------------------
+
+initialization
+  RegisterPolygonRenderer(TPolygonRenderer32VPR3);
+  RegisterPolygonRenderer(TPolygonRenderer32VPR3LCD);
+  RegisterPolygonRenderer(TPolygonRenderer32VPR3LCD2);
+  RegisterPolygonRenderer(TPolygonRenderer32VPR3MT);
+  RegisterPolygonRenderer(TPolygonRenderer32VPR3LCDMT);
+  RegisterPolygonRenderer(TPolygonRenderer32VPR3LCD2MT);
+
+end.
