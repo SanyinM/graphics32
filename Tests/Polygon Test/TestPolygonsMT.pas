@@ -67,6 +67,7 @@ type
     procedure ThreadCount;
     procedure BandHeight;
     procedure MergeMode;
+    procedure LongSpans;
     procedure ReusedPoints;
     procedure ReusedRenderer;
 
@@ -506,6 +507,37 @@ begin
   FExpected.CombineMode := cmMerge;
   FActual.CombineMode := cmMerge;
   CheckBatch('cmMerge', MakeMixedScene(200, 5, FFiller));
+end;
+
+procedure TTestPolygonsMT.LongSpans;
+const
+  Alpha: array[Boolean] of Cardinal = ($FF000000, $80000000);
+var
+  i: Integer;
+  P: TFloatPoint;
+  Color: TColor32;
+  Scene: TScene;
+begin
+  // Large shapes, with long spans that are completely covered. A renderer can render
+  // these in another way than the edges.
+  // Opaque pixels reveal small differences in the coverage.
+  RandSeed := 6;
+  SetLength(Scene, 60);
+  for i := 0 to High(Scene) do
+  begin
+    P := FloatPoint(Random * BitmapWidth, Random * BitmapHeight);
+    Color := (RandomColor and $00FFFFFF) or Alpha[Odd(i div 4)];
+    case i mod 4 of
+      0: Scene[i] := MakeShape(PolyPolygon(Circle(P.X, P.Y, 40 + Random * 100, 200)), Color);
+      1: // Ring
+        Scene[i] := MakeShape([Circle(P.X, P.Y, 120, 100), ReversePolygon(Circle(P.X, P.Y, 80 + Random * 30, 100))], Color);
+      2: // Overlapping, winding number 2 in the middle
+        Scene[i] := MakeShape([Circle(P.X, P.Y, 90, 80), Circle(P.X + 60, P.Y, 90, 80)], Color, TPolyFillMode((i div 4) mod 2));
+      3: Scene[i] := MakeShape(PolyPolygon(Star(P.X, P.Y, 60.0, 150.0, 5)), Color, pfAlternate);
+    end;
+  end;
+
+  CheckBatch('Long spans', Scene);
 end;
 
 procedure TTestPolygonsMT.ReusedPoints;
