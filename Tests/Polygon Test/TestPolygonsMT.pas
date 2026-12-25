@@ -1,6 +1,7 @@
 unit TestPolygonsMT;
 
-// Tests of the multi-threaded polygon renderers in GR32_Polygons.MT.
+// Tests of the multi-threaded polygon renderers in GR32_Polygons.MT and
+// GR32_Polygons.VPR3.
 //
 // The renderers must produce exactly the same pixels as the single-threaded
 // renderers they are based on, so most of the tests just compare the two.
@@ -106,7 +107,8 @@ uses
 
   GR32_LowLevel,
   GR32_ColorGradients,
-  GR32_VectorUtils;
+  GR32_VectorUtils,
+  GR32_Polygons.VPR3;
 
 {$RANGECHECKS OFF}
 
@@ -651,8 +653,12 @@ begin
   Renderer.MaxBatchSize := Size;
   CheckBatch('MaxBatchSize', Scene);
 
-  // The first batch must be rendered when it is full
-  Scene := MakeMixedScene(Size, 12);
+  // The first batch must be rendered when it is full. All the shapes must be visible, since
+  // the renderer doesn't have to record the others
+  RandSeed := 12;
+  SetLength(Scene, Size);
+  for i := 0 to High(Scene) do
+    Scene[i] := MakeShape(PolyPolygon(Circle(50 + i * 30, 100, 40, 24)), RandomColor);
   DrawExpected(Scene);
   FActual.Clear(BackgroundColor);
   Renderer.BeginDraw;
@@ -672,7 +678,11 @@ var
   Limit: Integer;
   Flushed: Boolean;
 begin
-  Scene := MakeComplexScene(20);
+  // VPR3 only needs memory for the points
+  if (Renderer is TPolygonRenderer32VPR3MT) then
+    Scene := MakeComplexScene(700)
+  else
+    Scene := MakeComplexScene(20);
   for Limit in [0, 1, 2] do
   begin
     Renderer.MaxMemory := Limit;
@@ -991,7 +1001,7 @@ begin
           for j := 0 to 2 do
           begin
             Expected := Filtered[3 * X + j];
-            if (Renderer is TPolygonRenderer32LCD2MT) then
+            if (Renderer is TPolygonRenderer32LCD2MT) or (Renderer is TPolygonRenderer32VPR3LCD2MT) then
               Expected := (Filtered[3 * X + j - 1] + Expected + Filtered[3 * X + j + 1]) / 3;
             if (Abs(Expected - Actual[j]) > Tolerance) then
               CheckEquals(Expected, Actual[j], Tolerance, Format('Shape %d, pixel (%d, %d), color %d', [i, X, Y, j]));
@@ -1043,25 +1053,29 @@ end;
 procedure InitializeTestSuites;
 var
   TestSuite: TTestSuite;
-  RendererTestSuite: TPolygonsMTTestSuite;
+
+  procedure AddRenderer(ReferenceClass: TPolygonRenderer32Class; RendererClass: TPolygonRenderer32VPRMTClass;
+    SpecialTests: TTestCaseClass);
+  var
+    RendererTestSuite: TPolygonsMTTestSuite;
+  begin
+    RendererTestSuite := TPolygonsMTTestSuite.Create(ReferenceClass, RendererClass);
+    TestSuite.AddSuite(RendererTestSuite);
+    RendererTestSuite.AddTests(TTestPolygonsMT);
+    RendererTestSuite.AddTests(SpecialTests);
+  end;
+
 begin
   TestSuite := TTestSuite.Create('GR32_Polygons.MT');
   RegisterTest(TestSuite);
 
-  RendererTestSuite := TPolygonsMTTestSuite.Create(TPolygonRenderer32VPR, TPolygonRenderer32VPRMT);
-  TestSuite.AddSuite(RendererTestSuite);
-  RendererTestSuite.AddTests(TTestPolygonsMT);
-  RendererTestSuite.AddTests(TTestPolygonsMTFiller);
+  AddRenderer(TPolygonRenderer32VPR, TPolygonRenderer32VPRMT, TTestPolygonsMTFiller);
+  AddRenderer(TPolygonRenderer32LCD, TPolygonRenderer32LCDMT, TTestPolygonsMTLCD);
+  AddRenderer(TPolygonRenderer32LCD2, TPolygonRenderer32LCD2MT, TTestPolygonsMTLCD);
 
-  RendererTestSuite := TPolygonsMTTestSuite.Create(TPolygonRenderer32LCD, TPolygonRenderer32LCDMT);
-  TestSuite.AddSuite(RendererTestSuite);
-  RendererTestSuite.AddTests(TTestPolygonsMT);
-  RendererTestSuite.AddTests(TTestPolygonsMTLCD);
-
-  RendererTestSuite := TPolygonsMTTestSuite.Create(TPolygonRenderer32LCD2, TPolygonRenderer32LCD2MT);
-  TestSuite.AddSuite(RendererTestSuite);
-  RendererTestSuite.AddTests(TTestPolygonsMT);
-  RendererTestSuite.AddTests(TTestPolygonsMTLCD);
+  AddRenderer(TPolygonRenderer32VPR3, TPolygonRenderer32VPR3MT, TTestPolygonsMTFiller);
+  AddRenderer(TPolygonRenderer32VPR3LCD, TPolygonRenderer32VPR3LCDMT, TTestPolygonsMTLCD);
+  AddRenderer(TPolygonRenderer32VPR3LCD2, TPolygonRenderer32VPR3LCD2MT, TTestPolygonsMTLCD);
 end;
 
 initialization
