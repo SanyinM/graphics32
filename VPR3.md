@@ -1,0 +1,202 @@
+# VPR3 polygon rasterizer
+
+VPR3 is an anti-aliased polygon rasterizer. It calculates the exact coverage of each pixel, like [VPR](docs/guide/vpr.md), but adds the edges directly to a buffer instead of dividing them into lists of line segments.
+
+| Unit | Contents |
+|---|---|
+| `GR32_VPR3` | The rasterizer: `TVPR3PolygonList`, `TVPR3Rasterizer` |
+| `GR32_Polygons.VPR3` | The renderers |
+
+| Renderer | Replaces |
+|---|---|
+| `TPolygonRenderer32VPR3` | `TPolygonRenderer32VPR` |
+| `TPolygonRenderer32VPR3LCD`, `TPolygonRenderer32VPR3LCD2` | `TPolygonRenderer32LCD`, `TPolygonRenderer32LCD2` |
+| `TPolygonRenderer32VPR3MT` | `TPolygonRenderer32VPRMT` |
+| `TPolygonRenderer32VPR3LCDMT`, `TPolygonRenderer32VPR3LCD2MT` | `TPolygonRenderer32LCDMT`, `TPolygonRenderer32LCD2MT` |
+
+## Overview
+
+![Overview](docs/images/vpr3-overview.svg)
+
+The buffer holds one band, 32 rows. When a band has been rendered the buffer is all zeros again, and is used for the next band and the next polygon.
+
+## 1. Adding an edge
+
+Each edge is split into rows, and each row into pixels. The part of the edge inside a pixel has two properties:
+
+* **DY**, the height. Negative if the edge goes up.
+* **M**, the average horizontal position inside the pixel, from 0 (left) to 1 (right).
+
+It only changes two values in the buffer:
+
+```pascal
+Row[X]     := Row[X]     + DY * (1 - M);
+Row[X + 1] := Row[X + 1] + DY * M;
+```
+
+The cumulative sum of the row, from left to right, is then the coverage.
+
+![What an edge adds to a row](docs/images/vpr3-edge.svg)
+
+The edges can be added in any order. Nothing is sorted.
+
+## 2. From edges to coverage
+
+A complete shape, before and after the sum:
+
+![A triangle in the buffer](docs/images/vpr3-shape.svg)
+
+The left side adds what the right side takes away again, so the sum is back at zero to the right of the shape. Inside the shape the sum is the winding number. The fill mode (even-odd or winding) is applied later, when the coverage is converted to alpha.
+
+## 3. The map
+
+Most pixels of a large shape aren't near an edge. To avoid reading them there is a map with one byte for each block of 8 pixels. `AddEdge` marks the blocks it changes.
+
+![Blocks of a ring](docs/images/vpr3-map.svg)
+
+`RenderBand` goes through the map row by row:
+
+* **Marked blocks** are summed, cleared and rendered with `RenderSpan`.
+* **Gaps** between marked blocks have the same coverage everywhere. If it's zero they are skipped, otherwise they are filled with a single color with `RenderSolid`.
+* **Short gaps**, less than 4 blocks, are treated as if they were marked. It's not worth splitting the span.
+
+> **Note:** The coverage of a gap isn't always a whole number, e.g. in the top row of a rectangle that starts in the middle of a pixel. Gaps like that go through `RenderSpan`. So do all gaps if there is a filler, or if the combine mode is `cmMerge`.
+
+## 4. Clipping
+
+The polygon isn't clipped. Edges outside the clip rect are moved to the border instead, since only their height matters for the pixels to the right of them.
+
+![Edges outside the clip rect](docs/images/vpr3-clip.svg)
+
+Before that, `RemoveOutside` drops the points that make no difference: Those where both neighbours are on the same outer side as the point itself.
+
+## 5. Threads
+
+The rows are independent of each other, so the bands can be rendered by different threads. Each thread has its own rasterizer, and its own buffer.
+
+![Bands and threads](docs/images/vpr3-bands.svg)
+
+* No two threads write to the same row.
+* A row gets the same result no matter which thread renders it, or how the bands are split. The pixels are exactly the same as with a single thread.
+* If a polygon is higher than 4 bands and has more than 16 points, the edges are first sorted into bands (`BuildBands`). A thread then only has to look at the edges of its own band.
+
+## Call tree
+
+```
+TPolygonRenderer32VPR3.PolyPolygonFS
+├─ TVPR3PolygonList.Add
+│  ├─ CopyContour               copy the points, get the bounds
+│  └─ RemoveOutside             if partly outside the clip rect
+│     └─ CopyNeeded
+└─ TVPR3Rasterizer.RenderPolygon
+   ├─ BuildBands                large polygons only
+   └─ RenderRows                for each band
+      ├─ SetupBand
+      ├─ AddContours, AddBand   all edges, or the edges of the band
+      │  ├─ AddEdge             4 rows at a time with SSE2
+      │  ├─ AddFlatEdge         edges that are wider than high
+      │  └─ AddClippedEdge      if partly outside the clip rect
+      │     └─ AddOutsideEdge   moves the outer parts to the border
+      └─ RenderBand
+         ├─ FindBlock           next marked block
+         ├─ SumBlocks           sum and clear
+         ├─ RenderBlocks        trims the ends, calls RenderSpan
+         └─ RenderSolid
+```
+
+`CopyContour`, `CopyNeeded`, `AddEdge`, `AddFlatEdge`, `SumBlocks`, `FindVisible` and `FindBlock` have a Pascal and an SSE2 version, see [CPU Feature Detection](docs/guide/cpu-feature-detection.md). Only the Pascal versions are used with FPC.
+
+## Usage
+
+```pascal
+uses
+  GR32, GR32_Polygons, GR32_VectorUtils, GR32_Polygons.VPR3;
+
+var
+  Renderer: TPolygonRenderer32VPR3;
+begin
+  Renderer := TPolygonRenderer32VPR3.Create(Bitmap);
+  try
+    Renderer.Color := clRed32;
+    Renderer.PolygonFS(Circle(100, 100, 50));
+    Renderer.PolygonFS(Star(250.0, 100.0, 30.0, 60.0, 5));
+  finally
+    Renderer.Free;
+  end;
+end;
+```
+
+Keep the renderer if there is more to draw. It reuses its buffers.
+
+With several threads the polygons are recorded, and rendered by `EndDraw`:
+
+```pascal
+var
+  Renderer: TPolygonRenderer32VPR3MT;
+  i: Integer;
+begin
+  Renderer := TPolygonRenderer32VPR3MT.Create;
+  try
+    Renderer.Bitmap := Bitmap;
+    Renderer.BeginDraw;
+    try
+      for i := 1 to 1000 do
+      begin
+        Renderer.Color := Random($1000000) or $80000000;
+        Renderer.PolygonFS(Circle(Random(Bitmap.Width), Random(Bitmap.Height), 20));
+      end;
+    finally
+      Renderer.EndDraw;
+    end;
+  finally
+    Renderer.Free;
+  end;
+end;
+```
+
+Don't access the bitmap between `BeginDraw` and `EndDraw` without calling `Flush` first.
+
+## Compared with VPR
+
+| | VPR | VPR3 |
+|---|---|---|
+| Edges | Lists of line segments per row | Added directly to the buffer |
+| Clipping | `ClipPolygon` | Outer edges moved to the border |
+| Memory | Allocated for each polygon | One buffer of 32 rows, reused |
+| Rounding of the coverage | Down | Nearest |
+
+The pixels aren't exactly the same. In the tests the difference is at most 3 of 255 levels, in about 0.2 % of the pixels.
+
+**Speed**, relative to VPR and VPRMT. Tests of the Benchmark example, 734 x 353 pixels, Win64, 6 threads for the MT renderers:
+
+| Test | VPR3 | VPR3MT |
+|---|---:|---:|
+| Ellipses | 1.2x | 1.2x |
+| Thin lines | 1.2x | 1.0x |
+| Thick lines | 1.2x | 1.1x |
+| Text | 1.8x | 3.1x |
+
+**Memory**, peak in KB, 1920 x 1080 pixels, Win64:
+
+| Scene | VPR | VPR3 | VPRMT | VPR3MT |
+|---|---:|---:|---:|---:|
+| 1 large circle | 61 | 226 | 315 | 1166 |
+| 1 polygon, 1000 random points | 5687 | 360 | 5997 | 1938 |
+| 100 ellipses | 59 | 395 | 3474 | 2419 |
+| 100 texts | 415 | 249 | 14936 | 7521 |
+
+## Good to know
+
+* `TVPR3Rasterizer` isn't thread safe. Use one per thread.
+* `RenderSpan` and `RenderSolid` must not call the rasterizer that called them. It raises an exception.
+* Polygons with NaN or infinite coordinates are ignored.
+* Pixels with a coverage below 1/1024 at the ends of a span aren't rendered. The alpha would be zero anyway.
+
+## References
+
+1. Cumulative sum of the coverage: `GR32_VPR`, Mattias Andersson
+2. Adding the edges directly to the buffer: [font-rs](https://github.com/raphlinus/font-rs), Raph Levien
+3. A map of the pixels touched by edges: [Blend2D](https://blend2d.com), Petr Kobalicek and Fabian Yzerman
+4. High-performance 2D graphics rendering on the CPU using sparse strips, Laurenz Stampfl, Master Thesis, ETH Zurich, 2025
+
+The exact area calculation goes back to LibArt (Raph Levien), FreeType and Anti-Grain Geometry (Maxim Shemanarev).

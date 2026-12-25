@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="300" viewBox="0 0 860 300">
+<title>What an edge adds to a row</title>
+<rect x="0.5" y="0.5" width="859" height="299" fill="#ffffff" stroke="#d0d7de" stroke-width="1" rx="6"/>
+<text x="100" y="34" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2328" text-anchor="start" font-weight="bold">Inside one pixel, DY = 1, M = 0.4</text>
+<polygon points="122,70 320,70 320,180 166,180" fill="#dbe7fd"/>
+<line x1="100" y1="70" x2="100" y2="180" stroke="#aab4bf" stroke-width="1"/>
+<line x1="210" y1="70" x2="210" y2="180" stroke="#aab4bf" stroke-width="1"/>
+<line x1="320" y1="70" x2="320" y2="180" stroke="#aab4bf" stroke-width="1"/>
+<line x1="100" y1="70" x2="320" y2="70" stroke="#aab4bf" stroke-width="1"/>
+<line x1="100" y1="180" x2="320" y2="180" stroke="#aab4bf" stroke-width="1"/>
+<line x1="122" y1="70" x2="166" y2="180" stroke="#cf222e" stroke-width="2.5"/>
+<text x="155" y="208" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#2f6feb" text-anchor="middle">.60</text>
+<text x="155" y="234" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2328" text-anchor="middle">.60</text>
+<text x="265" y="208" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#2f6feb" text-anchor="middle">.40</text>
+<text x="265" y="234" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2328" text-anchor="middle">1</text>
+<text x="24" y="208" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#2f6feb" text-anchor="start">Added</text>
+<text x="24" y="234" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="start">Sum</text>
+<text x="424" y="34" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2328" text-anchor="start" font-weight="bold">Through several pixels</text>
+<polygon points="464,70 824,70 824,150 704,150" fill="#dbe7fd"/>
+<line x1="424" y1="70" x2="424" y2="150" stroke="#aab4bf" stroke-width="1"/>
+<line x1="504" y1="70" x2="504" y2="150" stroke="#aab4bf" stroke-width="1"/>
+<line x1="584" y1="70" x2="584" y2="150" stroke="#aab4bf" stroke-width="1"/>
+<line x1="664" y1="70" x2="664" y2="150" stroke="#aab4bf" stroke-width="1"/>
+<line x1="744" y1="70" x2="744" y2="150" stroke="#aab4bf" stroke-width="1"/>
+<line x1="824" y1="70" x2="824" y2="150" stroke="#aab4bf" stroke-width="1"/>
+<line x1="424" y1="70" x2="824" y2="70" stroke="#aab4bf" stroke-width="1"/>
+<line x1="424" y1="150" x2="824" y2="150" stroke="#aab4bf" stroke-width="1"/>
+<line x1="464" y1="70" x2="704" y2="150" stroke="#cf222e" stroke-width="2.5"/>
+<text x="464" y="178" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#2f6feb" text-anchor="middle">.04</text>
+<text x="464" y="204" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2328" text-anchor="middle">.04</text>
+<text x="544" y="178" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#2f6feb" text-anchor="middle">.29</text>
+<text x="544" y="204" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2328" text-anchor="middle">.33</text>
+<text x="624" y="178" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#2f6feb" text-anchor="middle">.33</text>
+<text x="624" y="204" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2328" text-anchor="middle">.67</text>
+<text x="704" y="178" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#2f6feb" text-anchor="middle">.29</text>
+<text x="704" y="204" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2328" text-anchor="middle">.96</text>
+<text x="784" y="178" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#2f6feb" text-anchor="middle">.04</text>
+<text x="784" y="204" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2328" text-anchor="middle">1</text>
+<text x="360" y="178" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#2f6feb" text-anchor="start">Added</text>
+<text x="360" y="204" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="start">Sum</text>
+<text x="24" y="276" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5" fill="#656d76" text-anchor="start">Everything to the right of the edge is covered. The sum is the covered part of each pixel.</text>
+</svg>
