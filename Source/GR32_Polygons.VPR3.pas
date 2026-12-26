@@ -128,8 +128,8 @@ type
 //      its own rasterizer and only adds the edges inside the band. Nothing to
 //      prepare, nothing to wait for.
 //
-//   3) If a polygon has many edges, the first thread that gets to it sorts them
-//      into bands. The others use the lists once they are ready.
+//   3) Larger polygons have the top and bottom of every 16 edges, so a thread can skip
+//      most of the edges in other bands.
 //------------------------------------------------------------------------------
 type
   TRoundingModes = record
@@ -146,7 +146,6 @@ type
     CombineMode: TCombineMode;
     RenderSpan: TRenderSpanProc;
     RenderSolid: TRenderSolidProc;      // nil if not supported
-    BandState: Integer;                 // See PrepareBands
     // LCD only
     FillMode: TPolyFillMode;
     ClipLeft, ClipRight: Integer;
@@ -246,12 +245,6 @@ const
   RowWeight = 64;                       // A row
   CostlyPixelWeight = 4;                // A pixel with a filler or cmMerge
 
-  // Values of TVPR3Command.BandState
-  bsNone = 0;                           // Too small, no lists
-  bsNeeded = 1;
-  bsBuilding = 2;
-  bsReady = 3;
-
 //------------------------------------------------------------------------------
 
 // Returns the old value
@@ -261,16 +254,6 @@ begin
   Result := InterlockedExchangeAdd(Target, Increment);
 {$else}
   Result := AtomicIncrement(Target, Increment) - Increment;
-{$ifend}
-end;
-
-// False if the value isn't OldValue
-function AtomicReplace(var Target: Integer; OldValue, NewValue: Integer): Boolean; {$IFDEF USEINLINING} inline; {$ENDIF}
-begin
-{$if defined(FPC)}
-  Result := (InterlockedCompareExchange(Target, NewValue, OldValue) = OldValue);
-{$else}
-  Result := (AtomicCmpExchange(Target, NewValue, OldValue) = OldValue);
 {$ifend}
 end;
 
@@ -657,11 +640,6 @@ begin
     Exit;
   end;
 
-  if (TVPR3Rasterizer.NeedsBands(Command.Polygon)) then
-    Command.BandState := bsNeeded
-  else
-    Command.BandState := bsNone;
-
   // Guess: Half of the bounding box is covered
   Area := 0.5 * Command.Polygon.Width * Command.Polygon.Height;
   if (not Assigned(Command.RenderSolid)) then
@@ -691,11 +669,7 @@ var
   i, Band, Top, Bottom: Integer;
   FirstBand, LastBand: Integer;
 begin
-  // The edge lists use bands of VPR3BandHeight rows, aligned to VPR3BandHeight. Ours must
-  // fit inside those.
-  FBandSize := VPR3BandHeight;
-  while (FBandSize > BandHeight) and (FBandSize > 1) do
-    FBandSize := FBandSize div 2;
+  FBandSize := EnsureRange(BandHeight, 1, VPR3BandHeight);
 
   Top := MaxInt;
   Bottom := -MaxInt;
@@ -704,7 +678,7 @@ begin
     Top := Min(Top, FCommands[i].Polygon.Top);
     Bottom := Max(Bottom, FCommands[i].Polygon.Top + FCommands[i].Polygon.Height);
   end;
-  FBandTop := Top and (not (VPR3BandHeight - 1));
+  FBandTop := Top;
   FBandCount := (Bottom - FBandTop + FBandSize - 1) div FBandSize;
 
   // Counting sort, keeps the drawing order. Count in FBandStart[Band + 2], insert at
@@ -741,30 +715,12 @@ end;
 
 //------------------------------------------------------------------------------
 
-// True if the edge lists can be used. The first thread makes them, until then the others
-// just go through all the edges.
-function PrepareBands(Rasterizer: TVPR3Rasterizer; Polygons: TVPR3PolygonList; Command: PVPR3Command): Boolean;
-begin
-  if (Command.BandState = bsNone) then
-    Result := False
-  else
-  if (AtomicReplace(Command.BandState, bsNeeded, bsBuilding)) then
-  begin
-    Rasterizer.BuildBands(Polygons, Command.Polygon, Command.Polygon.Top and (not (VPR3BandHeight - 1)));
-    AtomicReplace(Command.BandState, bsBuilding, bsReady);
-    Result := True;
-  end else
-    // Memory barrier too
-    Result := AtomicReplace(Command.BandState, bsReady, bsReady);
-end;
-
 // Runs in all threads, until there are no more bands
 procedure TPolygonRenderer32VPR3MT.RenderBands(Index: Integer);
 var
   Worker: TVPR3Worker;
   Command: PVPR3Command;
   Band, i, Y: Integer;
-  UseBands: Boolean;
 begin
   SetRoundingModes(FRounding);
   Worker := FWorkers[Index];
@@ -777,8 +733,7 @@ begin
     begin
       Command := @FCommands[FBandItems[i]];
       Worker.FCommand := Command;
-      UseBands := PrepareBands(Worker.FRasterizer, FPolygons, Command);
-      Worker.FRasterizer.RenderRows(FPolygons, Command.Polygon, UseBands, Y, Y + FBandSize - 1,
+      Worker.FRasterizer.RenderRows(FPolygons, Command.Polygon, Y, Y + FBandSize - 1,
         Command.RenderSpan, Worker, Command.RenderSolid);
     end;
     Band := AtomicAdd(FNextBand, 1);
@@ -838,12 +793,7 @@ begin
   begin
     FNextBand := 0;
     FRounding := GetRoundingModes;
-    try
-      RunWorkers(ThreadCount, RenderBands);
-    finally
-      for i := 0 to ThreadCount - 1 do
-        FWorkers[i].FRasterizer.ReleaseBands;
-    end;
+    RunWorkers(ThreadCount, RenderBands);
   end else
     RenderSerial;
 end;
