@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="860" height="392" viewBox="0 0 860 392">
 <title>A triangle in the buffer, before and after the sum</title>
 <rect x="0.5" y="0.5" width="859" height="391" fill="#ffffff" stroke="#d0d7de" stroke-width="1" rx="6"/>
-<text x="22" y="36" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2328" text-anchor="start" font-weight="bold">After AddEdge</text>
+<text x="22" y="36" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" fill="#1f2328" text-anchor="start" font-weight="bold">After AddEdges</text>
 <rect x="22" y="58" width="33" height="33" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
 <rect x="55" y="58" width="33" height="33" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
 <rect x="88" y="58" width="33" height="33" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>

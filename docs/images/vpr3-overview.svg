@@ -15,7 +15,7 @@
 <rect x="342" y="34" width="316" height="276" fill="#fbfcfd" stroke="#656d76" stroke-width="1" rx="8"/>
 <text x="500" y="56" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">For each band of 32 rows</text>
 <rect x="362" y="72" width="276" height="62" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1" rx="5"/>
-<text x="500" y="94" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">AddEdge</text>
+<text x="500" y="94" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">AddEdges</text>
 <text x="500" y="112" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#656d76" text-anchor="middle">adds each edge to the buffer, marks the map</text>
 <line x1="500" y1="134" x2="500" y2="147" stroke="#656d76" stroke-width="1.5"/>
 <polygon points="500,152 503.48,144.8 496.52,144.8" fill="#656d76"/>
