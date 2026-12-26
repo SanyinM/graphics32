@@ -220,7 +220,7 @@ type
     // The area changed by a command, in pixels
     function GetChangedBounds(const Command: TVPRBatchCommand): TFloatRect; virtual;
   public
-    constructor Create; override;
+    constructor Create; overload; override;
     destructor Destroy; override;
 
     // IPolygonRendererBatching
