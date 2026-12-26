@@ -134,6 +134,7 @@ type
 
     function Acquire(Size: Integer): TVPRMemoryBlock;
     procedure Release(const Block: TVPRMemoryBlock);
+    procedure Reserve(Size, Count: Integer);
     procedure EndBatch(MaxSize: Int64);
   end;
 
@@ -172,6 +173,7 @@ type
     FCommands: array of TVPRBatchCommand;
     FCount: Integer;
     FStats: TVPRBatchStats;
+    FMaxClipWidth: Single;              // Widest clip rect so far
     FChangedBounds: TFloatRect;         // Area to pass to Bitmap.Changed when the batch has been rendered
     // Flush state
     FNext: Integer;                     // Next command to prepare
@@ -189,7 +191,9 @@ type
 
     procedure UpdateStats(const Points: TArrayOfArrayOfFloatPoint);
     procedure UpdateChangedBounds(const Command: TVPRBatchCommand);
+    function EstimateMemory: Double;
     function BatchIsFull: Boolean;
+    procedure ReserveMemory(ThreadCount: Integer);
     procedure DoWork(Index: Integer);
     procedure RenderSerial;
     function WaitForFlag(var Flag: Integer): Boolean;
@@ -417,6 +421,19 @@ begin
   finally
     FLock.Leave;
   end;
+end;
+
+// Make sure that there are Count free blocks of at least the specified size
+procedure TVPRMemoryPool.Reserve(Size, Count: Integer);
+var
+  Blocks: array of TVPRMemoryBlock;
+  i: Integer;
+begin
+  SetLength(Blocks, Count);
+  for i := 0 to Count - 1 do
+    Blocks[i] := Acquire(Size);
+  for i := 0 to Count - 1 do
+    Release(Blocks[i]);
 end;
 
 // Free blocks until no more than MaxSize bytes are left. The blocks that were not
@@ -648,6 +665,14 @@ begin
   Worker.SpanCapacity := 0;
 end;
 
+procedure GrowSpanData(Worker: PVPRBatchWorker; Size: Integer);
+begin
+  FreeSpanData(Worker);
+  GetMem(Worker.SpanData, Size * SizeOf(Single));
+  FillLongWord(Worker.SpanData^, Size, 0);
+  Worker.SpanCapacity := Size;
+end;
+
 // Render the rows FirstY..LastY of the current command of the worker
 procedure RenderRows(Worker: PVPRBatchWorker; FirstY, LastY: Integer);
 var
@@ -669,12 +694,7 @@ begin
   // The buffer covers [ClipX1-1..ClipX2+2]
   Size := ClipX2 - ClipX1 + 4;
   if (Size > Worker.SpanCapacity) then
-  begin
-    FreeSpanData(Worker);
-    GetMem(Worker.SpanData, Size * SizeOf(Single));
-    FillLongWord(Worker.SpanData^, Size, 0);
-    Worker.SpanCapacity := Size;
-  end;
+    GrowSpanData(Worker, Size);
   SpanData := @Worker.SpanData[-ClipX1 + 1];
 
   for i := FirstY - Command.Polygon.Top to LastY - Command.Polygon.Top do
@@ -871,16 +891,22 @@ end;
 
 //------------------------------------------------------------------------------
 
-function TPolygonRenderer32VPRMT.BatchIsFull: Boolean;
+// Memory needed by the scanlines of the batch, in bytes
+function TPolygonRenderer32VPRMT.EstimateMemory: Double;
 const
   // One line segment per row of each edge, and one line segment and a copy of the
   // point per vertex
   RowSize = SizeOf(TLineSegment);
   PointSize = SizeOf(TLineSegment) + SizeOf(TFloatPoint);
 begin
+  Result := RowSize * FStats.Rows + PointSize * FStats.Points;
+end;
+
+function TPolygonRenderer32VPRMT.BatchIsFull: Boolean;
+begin
   Result := (FCount >= MaxBatchSize);
   if (not Result) and (MaxMemory > 0) then
-    Result := (RowSize * FStats.Rows + PointSize * FStats.Points > MaxMemory * (1024.0 * 1024.0));
+    Result := (EstimateMemory > MaxMemory * (1024.0 * 1024.0));
 end;
 
 //------------------------------------------------------------------------------
@@ -931,6 +957,7 @@ begin
   SetPoints(Command^, Points, ClipRect);
 
   UpdateStats(Command.Points);
+  FMaxClipWidth := Max(FMaxClipWidth, Command.ClipRect.Right - Command.ClipRect.Left);
 
 {$IFDEF CHANGENOTIFICATIONS}
   // The update state is checked now, when the polygon is drawn, like in
@@ -1188,6 +1215,35 @@ end;
 
 //------------------------------------------------------------------------------
 
+// Allocate the memory of the workers here. If all threads did it at the same time the
+// memory manager would put them to sleep (Sleep(1)), which takes much longer than the
+// rendering.
+procedure TPolygonRenderer32VPRMT.ReserveMemory(ThreadCount: Integer);
+var
+  i, Size, Count: Integer;
+  Memory: Double;
+begin
+  // One block per thread that prepares polygons, and what the batch is expected to need
+  Count := Min(ThreadCount, (FCount + PolygonsPerTask - 1) div PolygonsPerTask);
+  Memory := EstimateMemory;
+  if (not IsNan(Memory)) and (Memory < MaxInt) then
+    Inc(Count, Trunc(Memory / MemoryBlockSize));
+  FMemoryPool.Reserve(MemoryBlockSize, Count);
+
+  // The LCD renderers use 3 values per pixel. The buffer is a little wider than the clip
+  // rect, see RenderRows.
+  Size := Ceil(Min(FMaxClipWidth, 3 * Bitmap.Width)) + 4;
+  for i := 0 to ThreadCount - 1 do
+  begin
+    if (Size > FWorkers[i].SpanCapacity) then
+      GrowSpanData(@FWorkers[i], Size);
+    if (Size > FWorkers[i].AlphaCapacity) then
+      GrowAlphaValues(@FWorkers[i], Size);
+    if (FWorkers[i].Memory.Blocks = nil) then
+      SetLength(FWorkers[i].Memory.Blocks, 16);
+  end;
+end;
+
 procedure TPolygonRenderer32VPRMT.Flush;
 var
   i, j: Integer;
@@ -1292,6 +1348,7 @@ begin
           FNextBand := 0;
           FAborted := 0;
           FBandCount := 0;
+          ReserveMemory(ThreadCount);
           RunWorkers(ThreadCount, DoWork);
         end;
 
