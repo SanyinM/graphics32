@@ -56,6 +56,9 @@ uses
 // The buffers are kept, so don't create a new renderer for each polygon.
 //
 // Polygons with NaN or infinite coordinates are ignored.
+//
+// A filler must not draw with the renderer that called it (exception), and can be
+// called several times per row.
 //------------------------------------------------------------------------------
 type
   TPolygonRenderer32VPR3 = class(TPolygonRenderer32VPR)
