@@ -979,6 +979,11 @@ begin
       if YMax < Y then
         YMax := Y;
 
+      // NaN or infinity, can't render that
+      if (PInteger(PByte(pY) - SizeOf(Single))^ and $7F800000 = $7F800000) or
+        (PInteger(pY)^ and $7F800000 = $7F800000) then
+        Exit;
+
       inc(PFloatPoint(pY)); // skips X value
     end;
   end;
