@@ -863,6 +863,10 @@ var
   i, State: Integer;
   Error: TObject;
 begin
+  // A DLL can't wait for its threads while it's being unloaded, so keep it loaded
+  if (IsLibrary) and (FThreads = nil) then
+    SafeLoadLibrary(GetModuleName(HInstance));
+
   // Create the threads that are missing
   while (Length(FThreads) < Count - 1) do
   begin
