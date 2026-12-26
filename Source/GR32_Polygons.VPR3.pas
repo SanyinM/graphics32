@@ -562,7 +562,6 @@ end;
 constructor TPolygonRenderer32VPR3MT.Create;
 begin
   inherited Create;
-  BandHeight := VPR3BandHeight;
   FRenderWhileRecording := True;
   FPolygons := TVPR3PolygonList.Create;
   FActivePolygons := TVPR3PolygonList.Create;
@@ -879,6 +878,8 @@ begin
   try
     BeginFillers;
     BuildBands;
+    // Don't wake more threads than there are bands. This thread is busy recording.
+    ThreadCount := Min(ThreadCount, FBandCount + 1);
     PrepareWorkers(ThreadCount);
   except
     ReleaseWorkers;
