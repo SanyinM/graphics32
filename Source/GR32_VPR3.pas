@@ -2119,7 +2119,7 @@ const
   // $3A800000 = MinCoverage (1/1024) as Single. Anything from there on sets bit 31.
   Bias = Cardinal($80000000 - $3A800000);
 var
-  Bits: PCardinalArray;
+  Bits: PCardinal;
 begin
   (*
   ** Left side of a shape:
@@ -2138,7 +2138,7 @@ begin
 
   // Faster than loop:
   // Same as Abs(Values[i]) >= MinCoverage. Positive floats sort like integers.
-  Bits := PCardinalArray(Values);
+  Bits := PCardinal(Values);
   Result := Integer(
     (((Bits[0] and $7FFFFFFF) + Bias) shr 31) or
     (((Bits[1] and $7FFFFFFF) + Bias) shr 31 shl 1) or
