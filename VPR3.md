@@ -50,7 +50,7 @@ The left side adds what the right side takes away again, so the sum is back at z
 
 ## 3. The map
 
-Most pixels of a large shape aren't near an edge. To avoid reading them there is a map with one byte for each block of 8 pixels. `AddEdge` marks the blocks it changes.
+Most pixels of a large shape aren't near an edge. To avoid reading them there is a map with one byte for each block of 8 pixels. `AddEdges` marks the blocks it changes.
 
 ![Blocks of a ring](docs/images/vpr3-map.svg)
 
@@ -93,9 +93,9 @@ TPolygonRenderer32VPR3.PolyPolygonFS
    └─ RenderRows                for each band
       ├─ SetupBand
       ├─ AddContours, AddBand   all edges, or the edges of the band
-      │  ├─ AddEdge             4 rows at a time with SSE2
-      │  ├─ AddFlatEdge         edges that are wider than high
-      │  └─ AddClippedEdge      if partly outside the clip rect
+      │  ├─ AddEdges            several edges at once, 4 rows at a time with SSE2
+      │  └─ AddClippedEdges     if partly outside the clip rect
+      │     ├─ AddEdges         the edges that are inside
       │     └─ AddOutsideEdge   moves the outer parts to the border
       └─ RenderBand
          ├─ FindBlock           next marked block
@@ -104,7 +104,7 @@ TPolygonRenderer32VPR3.PolyPolygonFS
          └─ RenderSolid
 ```
 
-`CopyContour`, `CopyNeeded`, `AddEdge`, `AddFlatEdge`, `SumBlocks`, `FindVisible` and `FindBlock` have a Pascal and an SSE2 version, see [CPU Feature Detection](docs/guide/cpu-feature-detection.md). Only the Pascal versions are used with FPC.
+`CopyContour`, `CopyNeeded`, `AddEdges`, `SumBlocks`, `FindVisible` and `FindBlock` have a Pascal and an SSE2 version, see [CPU Feature Detection](docs/guide/cpu-feature-detection.md). Only the Pascal versions are used with FPC.
 
 ## Usage
 
@@ -188,7 +188,8 @@ The pixels aren't exactly the same. In the tests the difference is at most 3 of 
 ## Good to know
 
 * `TVPR3Rasterizer` isn't thread safe. Use one per thread.
-* `RenderSpan` and `RenderSolid` must not call the rasterizer that called them. It raises an exception.
+* Don't draw with a renderer from inside its own filler, or from `RenderSpan`. It raises an exception. Use another renderer for that.
+* A filler can be called more than once per row, e.g. on both sides of a hole.
 * Polygons with NaN or infinite coordinates are ignored.
 * Pixels with a coverage below 1/1024 at the ends of a span aren't rendered. The alpha would be zero anyway.
 
