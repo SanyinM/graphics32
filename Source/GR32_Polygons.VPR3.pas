@@ -39,7 +39,7 @@ uses
   Math,
   GR32,
   GR32_Polygons,
-  GR32_Polygons.MT,
+  GR32_Polygons.Threading,
   GR32_VPR,
   GR32_VPR3;
 
@@ -178,7 +178,7 @@ type
     destructor Destroy; override;
   end;
 
-  TPolygonRenderer32VPR3MT = class(TPolygonRenderer32VPRMT)
+  TPolygonRenderer32VPR3MT = class(TCustomPolygonRenderer32MT)
   private
     FRenderWhileRecording: Boolean;
     // Being recorded
@@ -276,18 +276,6 @@ const
   PointWeight = 64;                     // A vertex
   RowWeight = 64;                       // A row
   CostlyPixelWeight = 4;                // A pixel with a filler or cmMerge
-
-//------------------------------------------------------------------------------
-
-// Returns the old value
-function AtomicAdd(var Target: Integer; Increment: Integer): Integer; {$IFDEF USEINLINING} inline; {$ENDIF}
-begin
-{$if defined(FPC)}
-  Result := InterlockedExchangeAdd(Target, Increment);
-{$else}
-  Result := AtomicIncrement(Target, Increment) - Increment;
-{$ifend}
-end;
 
 //------------------------------------------------------------------------------
 
@@ -836,7 +824,7 @@ begin
   SetRoundingModes(FRounding);
   Worker := FWorkers[Index];
 
-  Band := AtomicAdd(FNextBand, 1);
+  Band := AtomicAdd(FNextBand, 1) - 1;
   while (Band < FBandCount) do
   begin
     Y := FBandTop + Band * FBandSize;
@@ -847,7 +835,7 @@ begin
       Worker.FRasterizer.RenderRows(FActivePolygons, Command.Polygon, Y, Y + FBandSize - 1,
         Command.RenderSpan, Worker, Command.RenderSolid);
     end;
-    Band := AtomicAdd(FNextBand, 1);
+    Band := AtomicAdd(FNextBand, 1) - 1;
   end;
 end;
 

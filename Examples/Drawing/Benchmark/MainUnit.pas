@@ -134,6 +134,7 @@ uses
   GR32_Resamplers,
   GR32_Backends,
   GR32_VPR2,
+  GR32_Polygons.Threading,
   GR32_Polygons.MT,
   GR32_Polygons.GDI,
 {$ifndef FPC}
@@ -177,7 +178,7 @@ end;
 
 function TMainForm.SupportsThreads(RendererClass: TPolygonRenderer32Class): boolean;
 begin
-  Result := RendererClass.InheritsFrom(TPolygonRenderer32VPRMT);
+  Result := RendererClass.InheritsFrom(TCustomPolygonRenderer32MT);
 end;
 
 function TMainForm.SupportsRenderWhileRecording(RendererClass: TPolygonRenderer32Class): boolean;
@@ -308,8 +309,8 @@ begin
     try
       Renderer := RendererClass.Create;
       Renderer.Bitmap := Img.Bitmap;
-      if (Renderer is TPolygonRenderer32VPRMT) then
-        TPolygonRenderer32VPRMT(Renderer).ThreadCount := ThreadCount;
+      if (Renderer is TCustomPolygonRenderer32MT) then
+        TCustomPolygonRenderer32MT(Renderer).ThreadCount := ThreadCount;
 {$ifndef FPC}
       if (Renderer is TPolygonRenderer32VPR3MT) then
         TPolygonRenderer32VPR3MT(Renderer).RenderWhileRecording := CbxRenderWhileRecording.Checked;
