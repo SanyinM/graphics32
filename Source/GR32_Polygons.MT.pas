@@ -875,6 +875,10 @@ procedure TVPRThreadPool.CreateThreads(Count: Integer);
 var
   i: Integer;
 begin
+  // A DLL can't wait for its threads while it's being unloaded, so keep it loaded
+  if (IsLibrary) and (FThreads = nil) then
+    SafeLoadLibrary(GetModuleName(HInstance));
+
   while (Length(FThreads) < Count - 1) do
   begin
     i := Length(FThreads);
