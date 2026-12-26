@@ -2,6 +2,8 @@
 
 `Source/GR32_Polygons.MT.pas`: `TPolygonRenderer32VPRMT`, `TPolygonRenderer32LCDMT`, `TPolygonRenderer32LCD2MT`.
 
+`Source/GR32_Polygons.Threading.pas`: the thread pool and the base class `TCustomPolygonRenderer32MT` (`BeginDraw`/`EndDraw` and the settings).
+
 Uses the same rasterizer as `TPolygonRenderer32VPR`, so the result is pixel identical. Only the work is divided between threads.
 
 ## Usage
