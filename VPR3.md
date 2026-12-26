@@ -197,7 +197,7 @@ The pixels aren't exactly the same. In the tests the difference is at most 3 of 
 | Splines | 1.6x | 2.2x |
 | Text | 2.2x | 2.2x |
 
-The VPR3MT column was measured before `RenderWhileRecording` was added. The Benchmark example can't measure that correctly, since it doesn't count the time between the drawing calls, when the threads are already rendering. Measured with prepared polygons and the whole time from `BeginDraw` to `EndDraw`, compared with `RenderWhileRecording = False` (100 polygons per batch, 1000 small circles, 6 threads, 734 x 353 and 1920 x 1080 pixels, Win32 and Win64):
+The table was measured before `RenderWhileRecording` was added, and with an older version of the Benchmark example that included the creation of the strokes. The gain from `RenderWhileRecording`, measured with prepared polygons and the whole time from `BeginDraw` to `EndDraw` (100 polygons per batch, 1000 small circles, 6 threads, 734 x 353 and 1920 x 1080 pixels, Win32 and Win64):
 
 | Test | Faster |
 |---|---:|

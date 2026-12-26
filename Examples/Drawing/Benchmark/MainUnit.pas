@@ -94,6 +94,7 @@ type
     PnlTop: TPanel;
     Splitter1: TSplitter;
     CheckBoxBatch: TCheckBox;
+    CbxRenderWhileRecording: TCheckBox;
     CbxAutoThreads: TCheckBox;
     LblThreads: TLabel;
     SpinThreads: TSpinEdit;
@@ -108,6 +109,7 @@ type
   private
     Profiling: boolean;
     function SupportsThreads(RendererClass: TPolygonRenderer32Class): boolean;
+    function SupportsRenderWhileRecording(RendererClass: TPolygonRenderer32Class): boolean;
     function ThreadCount: integer;
     procedure UpdateThreadControls;
     procedure RunTest(RendererClass: TPolygonRenderer32Class; TestProc: TTestProc; Samples: integer = TEST_SAMPLES; TestTime: integer = TEST_DURATION);
@@ -157,9 +159,13 @@ end;
 procedure TMainForm.WriteTestResult(OperationsPerSecond: Integer);
 var
   Name: string;
+  RendererClass: TPolygonRenderer32Class;
 begin
   Name := cmbRenderer.Text;
-  if SupportsThreads(TPolygonRenderer32Class(PolygonRendererList[CmbRenderer.ItemIndex])) then
+  RendererClass := TPolygonRenderer32Class(PolygonRendererList[CmbRenderer.ItemIndex]);
+  if (CheckBoxBatch.Checked) and (not CbxRenderWhileRecording.Checked) and (SupportsRenderWhileRecording(RendererClass)) then
+    Name := Name + ' record first';
+  if SupportsThreads(RendererClass) then
   begin
     if (ThreadCount = 0) then
       Name := Name + ' (auto)'
@@ -174,6 +180,15 @@ begin
   Result := RendererClass.InheritsFrom(TPolygonRenderer32VPRMT);
 end;
 
+function TMainForm.SupportsRenderWhileRecording(RendererClass: TPolygonRenderer32Class): boolean;
+begin
+{$ifndef FPC}
+  Result := RendererClass.InheritsFrom(TPolygonRenderer32VPR3MT);
+{$else}
+  Result := False;
+{$endif}
+end;
+
 // Number of threads for the renderers that support it; 0 = one per processor
 function TMainForm.ThreadCount: integer;
 begin
@@ -185,13 +200,16 @@ end;
 
 procedure TMainForm.UpdateThreadControls;
 var
+  RendererClass: TPolygonRenderer32Class;
   Supported: boolean;
 begin
-  Supported := (CbxAllRenderers.Checked) or
-    (SupportsThreads(TPolygonRenderer32Class(PolygonRendererList[CmbRenderer.ItemIndex])));
+  RendererClass := TPolygonRenderer32Class(PolygonRendererList[CmbRenderer.ItemIndex]);
+  Supported := (CbxAllRenderers.Checked) or (SupportsThreads(RendererClass));
   CbxAutoThreads.Enabled := Supported;
   LblThreads.Enabled := Supported and (not CbxAutoThreads.Checked);
   SpinThreads.Enabled := LblThreads.Enabled;
+  CbxRenderWhileRecording.Enabled := (CheckBoxBatch.Checked) and
+    ((CbxAllRenderers.Checked) or (SupportsRenderWhileRecording(RendererClass)));
 end;
 
 procedure TMainForm.ThreadSettingsChange(Sender: TObject);
@@ -199,9 +217,63 @@ begin
   UpdateThreadControls;
 end;
 
+//----------------------------------------------------------------------------//
+// TPolygonRecorder
+//----------------------------------------------------------------------------//
+// Stores the polygons instead of rendering them
+type
+  TRecordedPolygon = record
+    Points: TArrayOfArrayOfFloatPoint;
+    ClipRect: TFloatRect;
+    Color: TColor32;
+    FillMode: TPolyFillMode;
+  end;
+
+  TPolygonRecorder = class(TPolygonRenderer32)
+  private
+    FPolygons: array of TRecordedPolygon;
+    FCount: Integer;
+  public
+    procedure PolyPolygonFS(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect); override;
+    procedure Clear;
+    procedure Play(Renderer: TPolygonRenderer32);
+  end;
+
+procedure TPolygonRecorder.PolyPolygonFS(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect);
+begin
+  if (FCount = Length(FPolygons)) then
+    SetLength(FPolygons, Max(64, FCount * 2));
+  FPolygons[FCount].Points := Points;
+  FPolygons[FCount].ClipRect := ClipRect;
+  FPolygons[FCount].Color := Color;
+  FPolygons[FCount].FillMode := FillMode;
+  Inc(FCount);
+end;
+
+procedure TPolygonRecorder.Clear;
+begin
+  FCount := 0;
+end;
+
+procedure TPolygonRecorder.Play(Renderer: TPolygonRenderer32);
+var
+  i: Integer;
+begin
+  for i := 0 to FCount - 1 do
+  begin
+    Renderer.Color := FPolygons[i].Color;
+    Renderer.FillMode := FPolygons[i].FillMode;
+    Renderer.PolyPolygonFS(FPolygons[i].Points, FPolygons[i].ClipRect, nil);
+  end;
+end;
+
+//----------------------------------------------------------------------------//
+
 procedure TMainForm.RunTest(RendererClass: TPolygonRenderer32Class; TestProc: TTestProc; Samples, TestTime: integer);
 var
   Canvas: TCanvas32;
+  Recorder: TPolygonRecorder;
+  Renderer: TPolygonRenderer32;
   FillBrush: TSolidBrush;
   StrokeBrush: TStrokeBrush;
   StopWatch: TStopWatch;
@@ -226,13 +298,29 @@ begin
   end else
     Iterations := Max(1, SpinBatch.Value);
 
+  Renderer := nil;
+  PolygonRendererBatching := nil;
   Canvas := TCanvas32.Create(Img.Bitmap);
   try
-    Canvas.Renderer := RendererClass.Create;
-    if (Canvas.Renderer is TPolygonRenderer32VPRMT) then
-      TPolygonRenderer32VPRMT(Canvas.Renderer).ThreadCount := ThreadCount;
+    Recorder := TPolygonRecorder.Create;
+    Canvas.Renderer := Recorder; // Owned by the canvas
 
     try
+      Renderer := RendererClass.Create;
+      Renderer.Bitmap := Img.Bitmap;
+      if (Renderer is TPolygonRenderer32VPRMT) then
+        TPolygonRenderer32VPRMT(Renderer).ThreadCount := ThreadCount;
+{$ifndef FPC}
+      if (Renderer is TPolygonRenderer32VPR3MT) then
+        TPolygonRenderer32VPR3MT(Renderer).RenderWhileRecording := CbxRenderWhileRecording.Checked;
+{$endif}
+
+      // If the rasterizer supports batching, we allow it to batch a block.
+      // One rasterizer that absolutely suffers, if we don't batch, is the
+      // Direct2D rasterizer.
+      if (CheckBoxBatch.Checked) then
+        Supports(Renderer, IPolygonRendererBatching, PolygonRendererBatching);
+
       Img.Bitmap.BeginUpdate;
       try
         Img.Bitmap.Clear(clWhite32);
@@ -254,44 +342,31 @@ begin
 
           repeat
 
-            // If the rasterizer supports batching, we allow it to batch a block.
-            // This might give batching rasterizers a slight unrealistic and
-            // unfair advantage. One rasterizer that absolutely suffers, if we don't
-            // batch, is the Direct2D rasterizer.
-            if (CheckBoxBatch.Checked) and (Supports(Canvas.Renderer, IPolygonRendererBatching, PolygonRendererBatching)) then
+            // Create the polygons first. A multi-threaded renderer can work in the
+            // background, so the stopwatch must not be paused while drawing.
+            Recorder.Clear;
+            for i := 1 to Iterations do
             begin
-              StopWatch.Start;
+              Canvas.BeginUpdate;
+              TestProc(Canvas, FillBrush, StrokeBrush);
+              Canvas.EndUpdate;
+            end;
+
+            StopWatch.Start;
+
+            if (PolygonRendererBatching <> nil) then
               PolygonRendererBatching.BeginDraw;
-              StopWatch.Stop;
-            end;
             try
-
-              for i := 1 to Iterations do
-              begin
-                Canvas.BeginUpdate;
-
-                // Build path
-                TestProc(Canvas, FillBrush, StrokeBrush);
-
-                StopWatch.Start;
-
-                // Flatten path and render
-                Canvas.EndUpdate;
-
-                StopWatch.Stop;
-
-                Inc(Operations);
-              end;
-
+              Recorder.Play(Renderer);
             finally
+              // For batching rasterizers, this is usually where the actual work will be done
               if (PolygonRendererBatching <> nil) then
-              begin
-                StopWatch.Start;
-                // For batching rasterizers, this is usually where the actual work will be done
                 PolygonRendererBatching.EndDraw;
-                StopWatch.Stop;
-              end;
             end;
+
+            StopWatch.Stop;
+
+            Inc(Operations, Iterations);
 
           until (Wallclock.ElapsedMilliseconds > TestTime);
 
@@ -335,6 +410,8 @@ begin
         MemoLog.Lines.Add(Format('%s: Failed', [cmbRenderer.Text]));
     end;
   finally
+    PolygonRendererBatching := nil;
+    Renderer.Free;
     Canvas.Free;
   end;
 end;
