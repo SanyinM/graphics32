@@ -80,6 +80,15 @@ The rows are independent of each other, so the bands can be rendered by differen
 * A row gets the same result no matter which thread renders it, or how the bands are split. The pixels are exactly the same as with a single thread.
 * If a polygon is higher than a band and has more than 32 points, the top and bottom of every 16 edges are stored first (`CalcRanges`). A thread can then skip most of the edges in other bands.
 
+Between `BeginDraw` and `EndDraw` the threads don't wait until everything has been recorded. When they are idle and there is enough to do, they start with what has been recorded so far, while the calling thread records the next polygons in a second list:
+
+```
+Calling thread   record 1 | record 2 | record 3 | EndDraw: help, render the rest
+Other threads             | render 1 | render 2 | render 3
+```
+
+A part is always finished before the next one starts, so the drawing order is kept and the pixels are the same. This can be turned off with `RenderWhileRecording`.
+
 ## Call tree
 
 ```
@@ -129,7 +138,7 @@ end;
 
 Keep the renderer if there is more to draw. It reuses its buffers.
 
-With several threads the polygons are recorded, and rendered by `EndDraw`:
+With several threads the polygons are recorded and rendered between `BeginDraw` and `EndDraw`. The bitmap is finished when `EndDraw` returns:
 
 ```pascal
 var
@@ -155,7 +164,17 @@ begin
 end;
 ```
 
-Don't access the bitmap between `BeginDraw` and `EndDraw` without calling `Flush` first.
+Between `BeginDraw` and `EndDraw`:
+
+* Call `Flush` before reading, drawing on, resizing or freeing the bitmap. The threads can be drawing on it at any time.
+* Don't change or free a filler that has been used, or anything it uses. The points and the color are copied.
+* An exception in a filler can be raised by any of the drawing functions, or by `EndDraw`. Always call `EndDraw` in a `finally` block.
+
+If existing code depends on the bitmap being unchanged until `EndDraw`, turn off the early start:
+
+```pascal
+Renderer.RenderWhileRecording := False;
+```
 
 ## Compared with VPR
 
@@ -178,6 +197,15 @@ The pixels aren't exactly the same. In the tests the difference is at most 3 of 
 | Splines | 1.6x | 2.2x |
 | Text | 2.2x | 2.2x |
 
+The VPR3MT column was measured before `RenderWhileRecording` was added. The Benchmark example can't measure that correctly, since it doesn't count the time between the drawing calls, when the threads are already rendering. Measured with prepared polygons and the whole time from `BeginDraw` to `EndDraw`, compared with `RenderWhileRecording = False` (100 polygons per batch, 1000 small circles, 6 threads, 734 x 353 and 1920 x 1080 pixels, Win32 and Win64):
+
+| Test | Faster |
+|---|---:|
+| Text | 26-41 % |
+| Small circles | 16-45 % |
+| Splines | 4-14 % |
+| Ellipses, thin and thick lines | -2 to 5 % |
+
 **Memory**, peak in KB, 1920 x 1080 pixels, Win64:
 
 | Scene | VPR | VPR3 | VPRMT | VPR3MT |
@@ -190,6 +218,7 @@ The pixels aren't exactly the same. In the tests the difference is at most 3 of 
 ## Good to know
 
 * `TVPR3Rasterizer` isn't thread safe. Use one per thread.
+* A renderer that has started rendering keeps the thread pool until `Flush` or `EndDraw`. Other renderers use `TParallel.For` in the meantime, which is slower but gives the same pixels.
 * Don't draw with a renderer from inside its own filler, or from `RenderSpan`. It raises an exception. Use another renderer for that.
 * A filler can be called more than once per row, e.g. on both sides of a hole.
 * Polygons with NaN or infinite coordinates are ignored.

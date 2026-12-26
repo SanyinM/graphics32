@@ -213,6 +213,13 @@ type
     FBatchLevel: Integer;
     // Run Worker(0..Count-1) in parallel
     procedure RunWorkers(Count: Integer; Worker: TWorkerProc);
+    // The same without waiting. The calling thread isn't used until FinishWorkers, where
+    // it runs Worker(0). AcquireWorkers fails if the thread pool can't be used.
+    function AcquireWorkers(Count: Integer): Boolean;
+    procedure StartWorkers(Count: Integer; Worker: TWorkerProc);
+    function WorkersActive: Boolean;
+    procedure FinishWorkers;
+    procedure ReleaseWorkers;
     function GetEffectiveThreadCount: Integer;
     procedure SetBitmap(const Value: TCustomBitmap32); override;
     // Set the points of a command, and what else depends on the type of renderer
@@ -657,6 +664,10 @@ type
     destructor Destroy; override;
     function TryAcquire: Boolean;
     procedure Release;
+    procedure CreateThreads(Count: Integer);
+    procedure Start(Count: Integer; const Proc: TWorkerProc);
+    function Active: Boolean;
+    procedure Finish;
     procedure Run(Count: Integer; const Proc: TWorkerProc);
   end;
 
@@ -859,12 +870,11 @@ begin
   AtomicDecrement(FState);
 end;
 
-procedure TVPRThreadPool.Run(Count: Integer; const Proc: TWorkerProc);
+// Create the threads that are missing
+procedure TVPRThreadPool.CreateThreads(Count: Integer);
 var
-  i, State: Integer;
-  Error: TObject;
+  i: Integer;
 begin
-  // Create the threads that are missing
   while (Length(FThreads) < Count - 1) do
   begin
     i := Length(FThreads);
@@ -873,7 +883,13 @@ begin
     FThreads[i].FSeen := FGeneration;
     FThreads[i].Start;
   end;
+end;
 
+// Start the job in all threads except the calling one
+procedure TVPRThreadPool.Start(Count: Integer; const Proc: TWorkerProc);
+var
+  i: Integer;
+begin
   FJobProc := Proc;
   FJobCount := Count;
   FError := nil;
@@ -883,9 +899,22 @@ begin
   AtomicIncrement(FGeneration);
   for i := 0 to Count - 2 do
     FThreads[i].Wake;
+end;
 
+// Is a thread working on the job? A thread that hasn't started yet doesn't count.
+function TVPRThreadPool.Active: Boolean;
+begin
+  Result := (VolatileRead(FState) <> JobOpen);
+end;
+
+// Do the part of the calling thread and wait for the others
+procedure TVPRThreadPool.Finish;
+var
+  State: Integer;
+  Error: TObject;
+begin
   try
-    Proc(0);
+    FJobProc(0);
   except
     SetError(FError, AcquireExceptionObject);
   end;
@@ -901,6 +930,13 @@ begin
   FError := nil;
   if (Error <> nil) then
     raise Error;
+end;
+
+procedure TVPRThreadPool.Run(Count: Integer; const Proc: TWorkerProc);
+begin
+  CreateThreads(Count);
+  Start(Count, Proc);
+  Finish;
 end;
 
 //------------------------------------------------------------------------------
@@ -1456,6 +1492,58 @@ begin
   end;
 {$ifend}
   Worker(0);
+end;
+
+//------------------------------------------------------------------------------
+
+function TPolygonRenderer32VPRMT.AcquireWorkers(Count: Integer): Boolean;
+begin
+{$if defined(USE_THREAD_POOL)}
+  Result := (FUseThreadPool) and (AcquireThreadPool <> nil);
+  if (Result) then
+    try
+      GThreadPool.CreateThreads(Count);
+    except
+      GThreadPool.Release;
+      raise;
+    end;
+{$else}
+  Result := False;
+{$ifend}
+end;
+
+procedure TPolygonRenderer32VPRMT.StartWorkers(Count: Integer; Worker: TWorkerProc);
+begin
+{$if defined(USE_THREAD_POOL)}
+  GThreadPool.Start(Count, Worker);
+{$ifend}
+end;
+
+function TPolygonRenderer32VPRMT.WorkersActive: Boolean;
+begin
+{$if defined(USE_THREAD_POOL)}
+  Result := GThreadPool.Active;
+{$else}
+  Result := False;
+{$ifend}
+end;
+
+procedure TPolygonRenderer32VPRMT.FinishWorkers;
+begin
+{$if defined(USE_THREAD_POOL)}
+  try
+    GThreadPool.Finish;
+  finally
+    GThreadPool.Release;
+  end;
+{$ifend}
+end;
+
+procedure TPolygonRenderer32VPRMT.ReleaseWorkers;
+begin
+{$if defined(USE_THREAD_POOL)}
+  GThreadPool.Release;
+{$ifend}
 end;
 
 //------------------------------------------------------------------------------
