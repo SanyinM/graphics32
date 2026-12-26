@@ -150,7 +150,6 @@ type
     FRangeCount: Integer;
     procedure AddRanges(var Polygon: TVPR3Polygon);
     procedure Grow(PointCount, ContourCount: Integer);
-    procedure RemoveOutside(var Polygon: TVPR3Polygon);
   public
     destructor Destroy; override;
 
@@ -273,9 +272,8 @@ const
 type
   TBounds = record
     Scale: array[0..3] of Single;       // X, Y, X, Y
-    Min: array[0..3] of Single;
-    Max: array[0..3] of Single;
     Sum: array[0..3] of Single;         // To detect NaN and infinity
+    Rect: TFloatRect;                   // Bounds of the last contour
   end;
 
 //------------------------------------------------------------------------------
@@ -303,7 +301,7 @@ var
   // First byte <> 0, or Count
   FindBlock: function(Map: PByte; Index, Count: Integer): Integer;
 
-  // Copy a contour without the points that RemoveOutside removes. Src = Dst is ok.
+  // Copy a contour without the points that are not needed. Src = Dst is ok.
   // Count: Number of edges. Returns the last point written.
   CopyNeeded: function(Src, Dst: PFloatPoint; Count: Integer; const Bounds: TFloatRect): PFloatPoint;
 
@@ -385,6 +383,11 @@ var
   First: PFloatPoint;
   X, Y: Single;
 begin
+  Bounds.Rect.Left := MaxSingle;
+  Bounds.Rect.Top := MaxSingle;
+  Bounds.Rect.Right := -MaxSingle;
+  Bounds.Rect.Bottom := -MaxSingle;
+
   First := Dst;
   Inc(Dst);
   while (Count > 0) do
@@ -394,14 +397,14 @@ begin
     Dst.X := X;
     Dst.Y := Y;
 
-    if (X < Bounds.Min[0]) then
-      Bounds.Min[0] := X;
-    if (X > Bounds.Max[0]) then
-      Bounds.Max[0] := X;
-    if (Y < Bounds.Min[1]) then
-      Bounds.Min[1] := Y;
-    if (Y > Bounds.Max[1]) then
-      Bounds.Max[1] := Y;
+    if (X < Bounds.Rect.Left) then
+      Bounds.Rect.Left := X;
+    if (X > Bounds.Rect.Right) then
+      Bounds.Rect.Right := X;
+    if (Y < Bounds.Rect.Top) then
+      Bounds.Rect.Top := Y;
+    if (Y > Bounds.Rect.Bottom) then
+      Bounds.Rect.Bottom := Y;
     Bounds.Sum[0] := Bounds.Sum[0] + X;
     Bounds.Sum[1] := Bounds.Sum[1] + Y;
 
@@ -425,9 +428,11 @@ asm
         ADD       RDX, 8
 
         MOVUPS    XMM5, [R9].TBounds.Scale
-        MOVUPS    XMM0, [R9].TBounds.Min
-        MOVUPS    XMM1, [R9].TBounds.Max
         MOVUPS    XMM2, [R9].TBounds.Sum
+        MOVQ      XMM0, [RCX]
+        MOVLHPS   XMM0, XMM0
+        MULPS     XMM0, XMM5                    // XMM0 <- Min, starts with the first point
+        MOVAPS    XMM1, XMM0                    // XMM1 <- Max
 
         // Two points at a time
         SUB       R8D, 2
@@ -455,9 +460,13 @@ asm
         ADDPS     XMM2, XMM3
         ADD       RDX, 8
 @Done:
-        MOVUPS    [R9].TBounds.Min, XMM0
-        MOVUPS    [R9].TBounds.Max, XMM1
         MOVUPS    [R9].TBounds.Sum, XMM2
+        MOVHLPS   XMM3, XMM0
+        MINPS     XMM0, XMM3
+        MOVHLPS   XMM3, XMM1
+        MAXPS     XMM1, XMM3
+        MOVLHPS   XMM0, XMM1
+        MOVUPS    [R9].TBounds.Rect, XMM0
 
         MOVQ      XMM3, [RDX - 8]
         MOVQ      [R10], XMM3
@@ -472,9 +481,11 @@ asm
         ADD       EDX, 8
 
         MOVUPS    XMM5, [EBX].TBounds.Scale
-        MOVUPS    XMM0, [EBX].TBounds.Min
-        MOVUPS    XMM1, [EBX].TBounds.Max
         MOVUPS    XMM2, [EBX].TBounds.Sum
+        MOVQ      XMM0, [EAX]
+        MOVLHPS   XMM0, XMM0
+        MULPS     XMM0, XMM5                    // XMM0 <- Min, starts with the first point
+        MOVAPS    XMM1, XMM0                    // XMM1 <- Max
 
         // Two points at a time
         SUB       ECX, 2
@@ -502,9 +513,13 @@ asm
         ADDPS     XMM2, XMM3
         ADD       EDX, 8
 @Done:
-        MOVUPS    [EBX].TBounds.Min, XMM0
-        MOVUPS    [EBX].TBounds.Max, XMM1
         MOVUPS    [EBX].TBounds.Sum, XMM2
+        MOVHLPS   XMM3, XMM0
+        MINPS     XMM0, XMM3
+        MOVHLPS   XMM3, XMM1
+        MAXPS     XMM1, XMM3
+        MOVLHPS   XMM0, XMM1
+        MOVUPS    [EBX].TBounds.Rect, XMM0
 
         MOVQ      XMM3, [EDX - 8]
         POP       EDX
@@ -2266,6 +2281,25 @@ end;
 //      CopyNeeded
 //
 //------------------------------------------------------------------------------
+// Drop a point if it and both its neighbours are on the same side of the bounds. Only the
+// height matters there, and an edge between the neighbours has the same height.
+(*
+** A..D are to the left:
+**
+**     A *      |                    A *      |
+**        \     |                      |      |
+**       B *    |                      |      |
+**        /     |  Bounds     ->       |      |  Bounds
+**     C *      |                      |      |
+**       |      |                      |      |
+**     D *      |                    D *      |
+**          \   |                         \   |
+**             \|                            \|
+**              | \                           | \
+**              |   * E                       |   * E
+**
+** B and C are dropped. D stays because of D-E.
+*)
 
 // One bit per side of Bounds that the point is outside of (or on)
 function GetSides(P: PFloatPoint; const Bounds: TFloatRect): Integer; {$IFDEF USEINLINING} inline; {$ENDIF}
@@ -2473,59 +2507,6 @@ begin
     SetLength(FContours, Max(ContourCount, Max(16, Length(FContours) * 2)));
 end;
 
-// Drop a point if it and both its neighbours are on the same side of the bounds. Only the
-// height matters there, and an edge between the neighbours has the same height.
-procedure TVPR3PolygonList.RemoveOutside(var Polygon: TVPR3Polygon);
-var
-  Bounds: TFloatRect;
-  Src, Dst, First: PFloatPoint;
-  i, Contour, Count: Integer;
-begin
-  (*
-  ** A..D are to the left:
-  **
-  **     A *      |                    A *      |
-  **        \     |                      |      |
-  **       B *    |                      |      |
-  **        /     |  Bounds     ->       |      |  Bounds
-  **     C *      |                      |      |
-  **       |      |                      |      |
-  **     D *      |                    D *      |
-  **          \   |                         \   |
-  **             \|                            \|
-  **              | \                           | \
-  **              |   * E                       |   * E
-  **
-  ** B and C are dropped. D stays because of D-E.
-  *)
-
-  Bounds := Polygon.Bounds;
-  Src := @FPoints[Polygon.FirstPoint];
-  Dst := Src;
-  Contour := Polygon.FirstContour;
-
-  for i := Polygon.FirstContour to Polygon.FirstContour + Polygon.ContourCount - 1 do
-  begin
-    First := Dst;
-    Count := FContours[i];
-
-    Dst := CopyNeeded(Src, Dst, Count, Bounds);
-    Inc(Src, Count + 1);
-
-    Count := (PByte(Dst) - PByte(First)) div SizeOf(TFloatPoint);
-    if (Count > 1) then
-    begin
-      FContours[Contour] := Count;
-      Inc(Contour);
-      Inc(Dst);
-    end else
-      Dst := First; // Completely outside
-  end;
-
-  Polygon.ContourCount := Contour - Polygon.FirstContour;
-  Polygon.PointCount := (PByte(Dst) - PByte(@FPoints[Polygon.FirstPoint])) div SizeOf(TFloatPoint);
-end;
-
 procedure TVPR3PolygonList.AddRanges(var Polygon: TVPR3Polygon);
 var
   Count: Integer;
@@ -2545,6 +2526,7 @@ var
   i, Count, PointCount: Integer;
   Bounds: TBounds;
   MinX, MinY, MaxX, MaxY: Single;
+  First, Last: PFloatPoint;
 begin
   Result := False;
 
@@ -2557,8 +2539,6 @@ begin
   for i := 0 to 3 do
   begin
     Bounds.Scale[i] := 1;
-    Bounds.Min[i] := MaxSingle;
-    Bounds.Max[i] := -MaxSingle;
     Bounds.Sum[i] := 0;
   end;
   Bounds.Scale[0] := ScaleX;
@@ -2568,13 +2548,39 @@ begin
   Polygon.FirstContour := FContourCount;
   Polygon.ContourCount := 0;
   PointCount := 0;
+  MinX := MaxSingle;
+  MinY := MaxSingle;
+  MaxX := -MaxSingle;
+  MaxY := -MaxSingle;
   for i := 0 to High(Points) do
   begin
     Count := Length(Points[i]);
     if (Count < 3) then
       continue; // Nothing inside
 
-    CopyContour(@Points[i][0], @FPoints[FPointCount + PointCount], Count, Bounds);
+    First := @FPoints[FPointCount + PointCount];
+    CopyContour(@Points[i][0], First, Count, Bounds);
+
+    MinX := Min(MinX, Bounds.Rect.Left);
+    MinY := Min(MinY, Bounds.Rect.Top);
+    MaxX := Max(MaxX, Bounds.Rect.Right);
+    MaxY := Max(MaxY, Bounds.Rect.Bottom);
+
+    // Completely outside
+    if (Bounds.Rect.Right <= ClipRect.Left) or (Bounds.Rect.Left >= ClipRect.Right) or
+      (Bounds.Rect.Bottom <= ClipRect.Top) or (Bounds.Rect.Top >= ClipRect.Bottom) then
+      continue;
+
+    // Partly outside
+    if (Bounds.Rect.Left < ClipRect.Left) or (Bounds.Rect.Right > ClipRect.Right) or
+      (Bounds.Rect.Top < ClipRect.Top) or (Bounds.Rect.Bottom > ClipRect.Bottom) then
+    begin
+      Last := CopyNeeded(First, First, Count, ClipRect);
+      Count := (PByte(Last) - PByte(First)) div SizeOf(TFloatPoint);
+      if (Count <= 1) then
+        continue;
+    end;
+
     FContours[FContourCount + Polygon.ContourCount] := Count;
     Inc(Polygon.ContourCount);
     Inc(PointCount, Count + 1);
@@ -2587,11 +2593,6 @@ begin
   if (not (Abs(Bounds.Sum[0]) <= MaxSingle)) or (not (Abs(Bounds.Sum[1]) <= MaxSingle)) or
     (not (Abs(Bounds.Sum[2]) <= MaxSingle)) or (not (Abs(Bounds.Sum[3]) <= MaxSingle)) then
     Exit;
-
-  MinX := Min(Bounds.Min[0], Bounds.Min[2]);
-  MinY := Min(Bounds.Min[1], Bounds.Min[3]);
-  MaxX := Max(Bounds.Max[0], Bounds.Max[2]);
-  MaxY := Max(Bounds.Max[1], Bounds.Max[3]);
 
   Polygon.Clipped := (MinX < ClipRect.Left) or (MinY < ClipRect.Top) or (MaxX > ClipRect.Right) or (MaxY > ClipRect.Bottom);
   if (Polygon.Clipped) then
@@ -2612,13 +2613,6 @@ begin
   Polygon.Top := RoundDown(MinY);
   Polygon.Width := RoundUp(MaxX) - Polygon.Left;
   Polygon.Height := RoundUp(MaxY) - Polygon.Top;
-
-  if (Polygon.Clipped) then
-  begin
-    RemoveOutside(Polygon);
-    if (Polygon.ContourCount = 0) then
-      Exit;
-  end;
 
   Polygon.FirstRange := -1;
   if (Polygon.Clipped) or ((Polygon.Height > VPR3BandHeight) and (Polygon.PointCount > 2 * RangeSize)) then

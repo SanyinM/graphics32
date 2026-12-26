@@ -69,7 +69,7 @@ The polygon isn't clipped. Edges outside the clip rect are moved to the border i
 
 ![Edges outside the clip rect](docs/images/vpr3-clip.svg)
 
-Before that, `RemoveOutside` drops the points that make no difference: Those where both neighbours are on the same outer side as the point itself.
+Before that, each contour is compared with the clip rect. Contours that are completely outside are dropped. If a contour is partly outside, `CopyNeeded` drops the points that make no difference: Those where both neighbours are on the same outer side as the point itself.
 
 ## 5. Threads
 
@@ -95,9 +95,8 @@ A part is always finished before the next one starts, so the drawing order is ke
 ```
 TPolygonRenderer32VPR3.PolyPolygonFS
 ├─ TVPR3PolygonList.Add
-│  ├─ CopyContour               copy the points, get the bounds
-│  ├─ RemoveOutside             if partly outside the clip rect
-│  │  └─ CopyNeeded
+│  ├─ CopyContour               copy the points, get the bounds of the contour
+│  ├─ CopyNeeded                if the contour is partly outside the clip rect
 │  └─ AddRanges                 larger polygons, or partly outside the clip rect
 │     └─ CalcRanges             top and bottom of every 16 edges
 └─ TVPR3Rasterizer.RenderPolygon
