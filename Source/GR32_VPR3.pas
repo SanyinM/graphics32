@@ -53,7 +53,7 @@ uses
   2. Split the polygon into bands of 32 rows. The buffer holds one band, one value
      per pixel, all zero at the start.
 
-  3. Split the edges into rows and pixels (AddEdge). DY is the height of the part
+  3. Split the edges into rows and pixels (AddEdges). DY is the height of the part
      inside a pixel, negative if it goes up. M is the average position, 0..1.
 
         Row[X]     := Row[X]     + DY * (1 - M);
@@ -77,7 +77,7 @@ uses
   6. The buffer is all zeros again, ready for the next band or polygon.
 
   The polygon isn't clipped. Edges outside the clip rect are moved to its border,
-  only their height matters there (AddClippedEdge).
+  only their height matters there (AddOutsideEdge).
 
   A row always gets the same result, however the bands are split. So the bands can
   be rendered in any order, by any thread. One rasterizer per thread.
@@ -264,7 +264,7 @@ const
   // Pixels below this are cut off at the ends of a span. Alpha would be 0 anyway.
   MinCoverage = 1 / 1024;
 
-  // AddEdge_SSE2 does four rows at a time and can write zeros below the band...
+  // AddEdges_SSE2 does four rows at a time and can write zeros below the band...
   ExtraRows = 3;
   // ...and to the right of it
   ExtraColumns = 4;
@@ -294,9 +294,8 @@ var
   // Copy a contour and update the bounds. The copy starts with the last point.
   CopyContour: procedure(Src, Dst: PFloatPoint; Count: Integer; var Bounds: TBounds);
 
-  // Add an edge to the band. Result <> 0: Not supported, use AddFlatEdge.
-  AddEdge: function(Buffer: PVPR3Buffer; P1, P2: PFloatPoint): Integer;
-  AddFlatEdge: function(Buffer: PVPR3Buffer; P1, P2: PFloatPoint): Integer;
+  // Add Count edges to the band: P[0]..P[1], P[1]..P[2], ...
+  AddEdges: procedure(Buffer: PVPR3Buffer; P: PFloatPoint; Count: Integer);
 
   // Cumulative sum of Count blocks. Clears Src and Map.
   SumBlocks: procedure(Src, Dst: PSingleArray; Map: PByte; Count: Integer; Sum: Single);
@@ -521,12 +520,10 @@ end;
 
 //------------------------------------------------------------------------------
 //
-//      AddEdge
+//      AddEdges
 //
 //------------------------------------------------------------------------------
-// Supports all edges.
-//------------------------------------------------------------------------------
-function AddEdge_Pas(Buffer: PVPR3Buffer; P1, P2: PFloatPoint): Integer;
+procedure AddEdge_Pas(Buffer: PVPR3Buffer; P1, P2: PFloatPoint);
 var
   X0, Y0, X1, Y1: Single;               // Y0 < Y1
   MinX, MaxX: Single;
@@ -575,8 +572,6 @@ begin
   **
   ** Up = same values, negative.
   *)
-
-  Result := 0;
 
   if (P1.Y < P2.Y) then
   begin
@@ -719,12 +714,22 @@ begin
   until (Ya >= LastY);
 end;
 
+procedure AddEdges_Pas(Buffer: PVPR3Buffer; P: PFloatPoint; Count: Integer);
+begin
+  while (Count > 0) do
+  begin
+    AddEdge_Pas(Buffer, P, P + 1);
+    Inc(P);
+    Dec(Count);
+  end;
+end;
+
 //------------------------------------------------------------------------------
 
 {$if defined(VPR3_SSE2)}
-// Four rows at a time. Only for Abs(DX) <= DY, or edges inside a single pixel (see
-// AddEdge_Pas). The edge is then at most one pixel wide per row, so it touches max two
-// pixels and changes max three values:
+// Edges inside a single pixel (@Pixel) and edges with Abs(DX) > DY (@Flat) are done like
+// in AddEdge_Pas, the others four rows at a time. Those are at most one pixel wide per
+// row, so they touch max two pixels and change max three values:
 //
 //   D      = Height in the row
 //   M      = D * average position in the first pixel
@@ -747,18 +752,24 @@ end;
 //
 // Rows below the edge have D = Q = 0. Keep them out of the map, otherwise the result
 // depends on how the bands are split.
-function AddEdge_SSE2(Buffer: PVPR3Buffer; P1, P2: PFloatPoint): Integer;
+procedure AddEdges_SSE2(Buffer: PVPR3Buffer; P: PFloatPoint; Count: Integer);
 asm
 {$if defined(TARGET_x64)}
   // RCX <- Buffer
-  // RDX <- P1
-  // R8 <- P2
+  // RDX <- P
+  // R8D <- Count
+  .PUSHNV RBX
+  .PUSHNV RSI
   .SAVENV XMM6
   .SAVENV XMM7
 
+        MOV       RBX, RDX
+        MOV       ESI, R8D
+
+@Edge:
         // Relative to the origin
-        MOVQ      XMM0, [RDX]
-        MOVQ      XMM1, [R8]
+        MOVQ      XMM0, [RBX]
+        MOVQ      XMM1, [RBX + 8]
         MOVAPS    XMM7, [RCX].TVPR3Buffer.Origin
         SUBPS     XMM0, XMM7
         SUBPS     XMM1, XMM7
@@ -784,16 +795,16 @@ asm
         MOVAPS    XMM4, XMM6
         SUBPS     XMM4, XMM5                    // DY
         MOVAPS    XMM7, XMM1
+        MOVSS     [RCX].TVPR3Buffer.MaxX, XMM1    // For @Flat
         SUBPS     XMM1, XMM0                    // XMM1 <- [. . DY DX]
 
         // Horizontal or in another band
-        XOR       EAX, EAX
         UCOMISS   XMM5, XMM6
-        JAE       @Done
+        JAE       @NextEdge
         UCOMISS   XMM6, DWORD PTR [RCX].TVPR3Buffer.FirstRow
-        JBE       @Done
+        JBE       @NextEdge
         UCOMISS   XMM5, DWORD PTR [RCX].TVPR3Buffer.LastRow
-        JAE       @Done
+        JAE       @NextEdge
 
         // Inside a single pixel?
         CVTTPS2DQ XMM3, XMM0
@@ -803,12 +814,11 @@ asm
         CMP       EAX, 15
         JE        @Pixel
 
-        // Abs(DX) > DY: Not supported
+        // Abs(DX) > DY?
         MOVAPS    XMM3, XMM1
         ANDPS     XMM3, [RCX].TVPR3Buffer.AbsMask
-        MOV       EAX, 1
         UCOMISS   XMM3, XMM4
-        JA        @Done
+        JA        @Flat
 
         MOVAPS    [RCX].TVPR3Buffer.Sign, XMM2
         SHUFPS    XMM0, XMM0, 0
@@ -956,8 +966,7 @@ asm
         UCOMISS   XMM7, DWORD PTR [RCX].TVPR3Buffer.Y1
         JB        @Loop
 
-        XOR       EAX, EAX
-        JMP       @Done
+        JMP       @NextEdge
 
 @Pixel:
         // XMM3 <- [. . Row Column]
@@ -980,26 +989,197 @@ asm
         MOVSS     DWORD PTR [R8 + RAX * 4], XMM4
         ADDSS     XMM0, DWORD PTR [R8 + RAX * 4 + 4]
         MOVSS     DWORD PTR [R8 + RAX * 4 + 4], XMM0
-        LEA       ECX, [EAX + 1]
+        LEA       R9D, [EAX + 1]
         SHR       EAX, BlockShift
-        SHR       ECX, BlockShift
+        SHR       R9D, BlockShift
         MOV       BYTE PTR [RDX + RAX], 1
-        MOV       BYTE PTR [RDX + RCX], 1
-        XOR       EAX, EAX
-@Done:
+        MOV       BYTE PTR [RDX + R9], 1
+        JMP       @NextEdge
+
+@Flat:
+        // Abs(DX) > DY, one row at a time. XMM3 = Abs(DX), MaxX = X1
+        MOVSS     DWORD PTR [RCX].TVPR3Buffer.X0, XMM0
+        MOVSS     DWORD PTR [RCX].TVPR3Buffer.Y0, XMM5
+        MOVSS     DWORD PTR [RCX].TVPR3Buffer.Sign, XMM2
+        MOVAPS    XMM7, XMM0
+        MINSS     XMM7, [RCX].TVPR3Buffer.MaxX
+        MAXSS     XMM0, [RCX].TVPR3Buffer.MaxX
+        MOVSS     [RCX].TVPR3Buffer.MinX, XMM7
+        MOVSS     [RCX].TVPR3Buffer.MaxX, XMM0
+
+        // K = DX / DY, Slope = Sign * DY / Abs(DX)
+        DIVSS     XMM1, XMM4
+        MOVSS     DWORD PTR [RCX].TVPR3Buffer.K, XMM1
+        MULSS     XMM4, XMM2
+        DIVSS     XMM4, XMM3
+        MOVSS     [RCX].TVPR3Buffer.Slope, XMM4
+        MULSS     XMM4, DWORD PTR [RCX].TVPR3Buffer.Half
+        MOVSS     [RCX].TVPR3Buffer.HalfSlope, XMM4
+
+        MINSS     XMM6, DWORD PTR [RCX].TVPR3Buffer.LastRow
+        MOVSS     DWORD PTR [RCX].TVPR3Buffer.Y1, XMM6
+
+        // First row
+        CVTTSS2SI EAX, XMM5
+        CMP       EAX, [RCX].TVPR3Buffer.IntFirstRow
+        CMOVL     EAX, [RCX].TVPR3Buffer.IntFirstRow
+        MOVSXD    RAX, EAX
+        MOV       R8, RAX
+        IMUL      R8, [RCX].TVPR3Buffer.Stride
+        ADD       R8, [RCX].TVPR3Buffer.Values
+        MOV       R9, RAX
+        IMUL      R9, [RCX].TVPR3Buffer.MapStride
+        ADD       R9, [RCX].TVPR3Buffer.Map
+        CVTSI2SS  XMM7, EAX
+        ADDSS     XMM7, DWORD PTR [RCX].TVPR3Buffer.One     // XMM7 <- Row + 1
+
+        // Start of the edge or the band
+        MOVAPS    XMM0, XMM5
+        MAXSS     XMM0, DWORD PTR [RCX].TVPR3Buffer.FirstRow // XMM0 <- Ya
+        MOVAPS    XMM1, XMM0
+        SUBSS     XMM1, XMM5
+        MULSS     XMM1, DWORD PTR [RCX].TVPR3Buffer.K
+        ADDSS     XMM1, DWORD PTR [RCX].TVPR3Buffer.X0
+        MINSS     XMM1, [RCX].TVPR3Buffer.MaxX
+        MAXSS     XMM1, [RCX].TVPR3Buffer.MinX              // XMM1 <- Xa
+
+@FlatLoop:
+        // End of the edge in this row
+        MOVAPS    XMM2, XMM7
+        MINSS     XMM2, DWORD PTR [RCX].TVPR3Buffer.Y1      // Yb
+        MOVAPS    XMM3, XMM2
+        SUBSS     XMM3, DWORD PTR [RCX].TVPR3Buffer.Y0
+        MULSS     XMM3, DWORD PTR [RCX].TVPR3Buffer.K
+        ADDSS     XMM3, DWORD PTR [RCX].TVPR3Buffer.X0
+        MINSS     XMM3, [RCX].TVPR3Buffer.MaxX
+        MAXSS     XMM3, [RCX].TVPR3Buffer.MinX              // Xb
+        MOVAPS    XMM4, XMM2
+        SUBSS     XMM4, XMM0
+        MULSS     XMM4, DWORD PTR [RCX].TVPR3Buffer.Sign    // D
+        MOVAPS    XMM0, XMM2                    // Next Ya
+
+        MOVAPS    XMM5, XMM1
+        MINSS     XMM5, XMM3                    // Xl
+        MAXSS     XMM1, XMM3                    // Xr
+        CVTTSS2SI EAX, XMM5                    // Column
+        CVTTSS2SI EDX, XMM1                    // LastColumn
+
+        LEA       R10D, [EAX + 1]
+        CMP       EDX, R10D
+        JG        @Wide
+
+        // One or two pixels, same as in @Loop
+        CVTSI2SS  XMM6, EAX
+        SUBSS     XMM5, XMM6
+        SUBSS     XMM1, XMM6
+        ADDSS     XMM5, XMM1
+        MULSS     XMM5, DWORD PTR [RCX].TVPR3Buffer.Half
+        MULSS     XMM5, XMM4                    // M
+        XORPS     XMM6, XMM6
+        SUBSS     XMM1, DWORD PTR [RCX].TVPR3Buffer.One
+        MAXSS     XMM1, XMM6
+        MULSS     XMM1, XMM1
+        MULSS     XMM1, [RCX].TVPR3Buffer.HalfSlope         // Q
+        SUBSS     XMM4, XMM5
+        ADDSS     XMM4, XMM1                    // D - M + Q
+        SUBSS     XMM5, XMM1
+        SUBSS     XMM5, XMM1                    // M - 2 * Q
+        ADDSS     XMM4, DWORD PTR [R8 + RAX * 4]
+        ADDSS     XMM5, DWORD PTR [R8 + RAX * 4 + 4]
+        ADDSS     XMM1, DWORD PTR [R8 + RAX * 4 + 8]
+        MOVSS     DWORD PTR [R8 + RAX * 4], XMM4
+        MOVSS     DWORD PTR [R8 + RAX * 4 + 4], XMM5
+        MOVSS     DWORD PTR [R8 + RAX * 4 + 8], XMM1
+
+        LEA       EDX, [EAX + 2]
+        SHR       EAX, BlockShift
+        SHR       EDX, BlockShift
+        MOV       BYTE PTR [R9 + RAX], 1
+        MOV       BYTE PTR [R9 + RDX], 1
+        JMP       @NextRow
+
+@Wide:
+        // First pixel, a triangle
+        CVTSI2SS  XMM6, R10D
+        SUBSS     XMM6, XMM5                    // F
+        MOVAPS    XMM2, XMM6
+        MULSS     XMM2, XMM2
+        MULSS     XMM2, [RCX].TVPR3Buffer.HalfSlope
+        ADDSS     XMM6, DWORD PTR [RCX].TVPR3Buffer.Half
+        MULSS     XMM6, [RCX].TVPR3Buffer.Slope
+        SUBSS     XMM6, XMM2                    // Second pixel
+        ADDSS     XMM2, DWORD PTR [R8 + RAX * 4]
+        ADDSS     XMM6, DWORD PTR [R8 + RAX * 4 + 4]
+        MOVSS     DWORD PTR [R8 + RAX * 4], XMM2
+        MOVSS     DWORD PTR [R8 + RAX * 4 + 4], XMM6
+
+        // Last pixel, all but a triangle
+        CVTSI2SS  XMM6, EDX
+        SUBSS     XMM1, XMM6
+        MULSS     XMM1, XMM1
+        MULSS     XMM1, [RCX].TVPR3Buffer.HalfSlope
+        SUBSS     XMM4, XMM1
+        SUBSS     XMM6, DWORD PTR [RCX].TVPR3Buffer.Half
+        SUBSS     XMM6, XMM5
+        MULSS     XMM6, [RCX].TVPR3Buffer.Slope
+        SUBSS     XMM4, XMM6
+        ADDSS     XMM4, DWORD PTR [R8 + RDX * 4]
+        ADDSS     XMM1, DWORD PTR [R8 + RDX * 4 + 4]
+        MOVSS     DWORD PTR [R8 + RDX * 4], XMM4
+        MOVSS     DWORD PTR [R8 + RDX * 4 + 4], XMM1
+
+        // Pixels in the middle
+        MOVSS     XMM2, [RCX].TVPR3Buffer.Slope
+        INC       R10D
+        CMP       R10D, EDX
+        JGE       @Mark
+@Middle:
+        MOVSS     XMM6, DWORD PTR [R8 + R10 * 4]
+        ADDSS     XMM6, XMM2
+        MOVSS     DWORD PTR [R8 + R10 * 4], XMM6
+        INC       R10D
+        CMP       R10D, EDX
+        JL        @Middle
+
+@Mark:
+        INC       EDX
+        SHR       EAX, BlockShift
+        SHR       EDX, BlockShift
+@MarkLoop:
+        MOV       BYTE PTR [R9 + RAX], 1
+        INC       EAX
+        CMP       EAX, EDX
+        JLE       @MarkLoop
+
+@NextRow:
+        MOVAPS    XMM1, XMM3                    // Next Xa
+        ADDSS     XMM7, DWORD PTR [RCX].TVPR3Buffer.One
+        ADD       R8, [RCX].TVPR3Buffer.Stride
+        ADD       R9, [RCX].TVPR3Buffer.MapStride
+        UCOMISS   XMM0, DWORD PTR [RCX].TVPR3Buffer.Y1
+        JB        @FlatLoop
+@NextEdge:
+        ADD       RBX, 8
+        DEC       ESI
+        JNZ       @Edge
 
 {$else}
   // EAX <- Buffer
-  // EDX <- P1
-  // ECX <- P2
+  // EDX <- P
+  // ECX <- Count
         PUSH      EBX
         PUSH      ESI
         PUSH      EDI
+        PUSH      EBP
+        PUSH      ECX                           // [ESP] <- Count
         MOV       EBX, EAX
+        MOV       EBP, EDX
+
+@Edge:
 
         // Relative to the origin
-        MOVQ      XMM0, [EDX]
-        MOVQ      XMM1, [ECX]
+        MOVQ      XMM0, [EBP]
+        MOVQ      XMM1, [EBP + 8]
         MOVAPS    XMM7, [EBX].TVPR3Buffer.Origin
         SUBPS     XMM0, XMM7
         SUBPS     XMM1, XMM7
@@ -1025,16 +1205,16 @@ asm
         MOVAPS    XMM4, XMM6
         SUBPS     XMM4, XMM5                    // DY
         MOVAPS    XMM7, XMM1
+        MOVSS     [EBX].TVPR3Buffer.MaxX, XMM1    // For @Flat
         SUBPS     XMM1, XMM0                    // XMM1 <- [. . DY DX]
 
         // Horizontal or in another band
-        XOR       EAX, EAX
         UCOMISS   XMM5, XMM6
-        JAE       @Done
+        JAE       @NextEdge
         UCOMISS   XMM6, DWORD PTR [EBX].TVPR3Buffer.FirstRow
-        JBE       @Done
+        JBE       @NextEdge
         UCOMISS   XMM5, DWORD PTR [EBX].TVPR3Buffer.LastRow
-        JAE       @Done
+        JAE       @NextEdge
 
         // Inside a single pixel?
         CVTTPS2DQ XMM3, XMM0
@@ -1044,12 +1224,11 @@ asm
         CMP       EAX, 15
         JE        @Pixel
 
-        // Abs(DX) > DY: Not supported
+        // Abs(DX) > DY?
         MOVAPS    XMM3, XMM1
         ANDPS     XMM3, [EBX].TVPR3Buffer.AbsMask
-        MOV       EAX, 1
         UCOMISS   XMM3, XMM4
-        JA        @Done
+        JA        @Flat
 
         MOVAPS    [EBX].TVPR3Buffer.Sign, XMM2
         SHUFPS    XMM0, XMM0, 0
@@ -1195,8 +1374,7 @@ asm
         UCOMISS   XMM7, DWORD PTR [EBX].TVPR3Buffer.Y1
         JB        @Loop
 
-        XOR       EAX, EAX
-        JMP       @Done
+        JMP       @NextEdge
 
 @Pixel:
         // XMM3 <- [. . Row Column]
@@ -1224,286 +1402,33 @@ asm
         SHR       ECX, BlockShift
         MOV       BYTE PTR [EDX + EAX], 1
         MOV       BYTE PTR [EDX + ECX], 1
-        XOR       EAX, EAX
-@Done:
-        POP       EDI
-        POP       ESI
-        POP       EBX
-{$ifend}
-end;
-{$ifend}
+        JMP       @NextEdge
 
-//------------------------------------------------------------------------------
-
-{$if defined(VPR3_SSE2)}
-// AddEdge_Pas in SSE2, for the edges that AddEdge_SSE2 can't do. Doesn't check for
-// horizontal edges, or edges outside the band.
-function AddFlatEdge_SSE2(Buffer: PVPR3Buffer; P1, P2: PFloatPoint): Integer;
-asm
-{$if defined(TARGET_x64)}
-  // RCX <- Buffer
-  // RDX <- P1
-  // R8 <- P2
-  .SAVENV XMM6
-  .SAVENV XMM7
-
-        // Relative to the origin
-        MOVQ      XMM0, [RDX]
-        MOVQ      XMM1, [R8]
-        MOVAPS    XMM7, [RCX].TVPR3Buffer.Origin
-        SUBPS     XMM0, XMM7
-        SUBPS     XMM1, XMM7
-
-        // Sort by Y
-        MOVSS     XMM4, DWORD PTR [RCX].TVPR3Buffer.One     // XMM4 <- Sign
-        MOVAPS    XMM2, XMM0
-        MOVAPS    XMM3, XMM1
-        SHUFPS    XMM2, XMM2, $55
-        SHUFPS    XMM3, XMM3, $55
-        UCOMISS   XMM3, XMM2
-        JAE       @Sorted
-        MOVAPS    XMM5, XMM0
-        MOVAPS    XMM0, XMM1
-        MOVAPS    XMM1, XMM5
-        MOVAPS    XMM5, XMM2
-        MOVAPS    XMM2, XMM3
-        MOVAPS    XMM3, XMM5
-        XORPS     XMM5, XMM5
-        SUBSS     XMM5, XMM4
-        MOVAPS    XMM4, XMM5
-@Sorted:                                        // XMM0 <- X0, XMM2 <- Y0, XMM1 <- X1, XMM3 <- Y1
-        MOVSS     DWORD PTR [RCX].TVPR3Buffer.X0, XMM0
-        MOVSS     DWORD PTR [RCX].TVPR3Buffer.Y0, XMM2
-        MOVSS     DWORD PTR [RCX].TVPR3Buffer.Sign, XMM4
-
-        MOVAPS    XMM5, XMM0
-        MINSS     XMM5, XMM1
-        MOVSS     [RCX].TVPR3Buffer.MinX, XMM5
-        MOVAPS    XMM5, XMM0
-        MAXSS     XMM5, XMM1
-        MOVSS     [RCX].TVPR3Buffer.MaxX, XMM5
-
-        // K = DX / DY, Slope = Sign * DY / Abs(DX)
-        SUBSS     XMM1, XMM0                    // DX
-        MOVAPS    XMM6, XMM3
-        SUBSS     XMM6, XMM2                    // DY
-        MOVAPS    XMM5, XMM1
-        DIVSS     XMM5, XMM6
-        MOVSS     DWORD PTR [RCX].TVPR3Buffer.K, XMM5
-        ANDPS     XMM1, [RCX].TVPR3Buffer.AbsMask
-        MULSS     XMM6, XMM4
-        DIVSS     XMM6, XMM1
-        MOVSS     [RCX].TVPR3Buffer.Slope, XMM6
-        MULSS     XMM6, DWORD PTR [RCX].TVPR3Buffer.Half
-        MOVSS     [RCX].TVPR3Buffer.HalfSlope, XMM6
-
-        MINSS     XMM3, DWORD PTR [RCX].TVPR3Buffer.LastRow
-        MOVSS     DWORD PTR [RCX].TVPR3Buffer.Y1, XMM3
-
-        // First row
-        CVTTSS2SI EAX, XMM2
-        CMP       EAX, [RCX].TVPR3Buffer.IntFirstRow
-        CMOVL     EAX, [RCX].TVPR3Buffer.IntFirstRow
-        MOVSXD    RAX, EAX
-        MOV       R8, RAX
-        IMUL      R8, [RCX].TVPR3Buffer.Stride
-        ADD       R8, [RCX].TVPR3Buffer.Values
-        MOV       R9, RAX
-        IMUL      R9, [RCX].TVPR3Buffer.MapStride
-        ADD       R9, [RCX].TVPR3Buffer.Map
-        CVTSI2SS  XMM7, EAX
-        ADDSS     XMM7, DWORD PTR [RCX].TVPR3Buffer.One     // XMM7 <- Row + 1
-
-        // Start of the edge or the band
-        MOVAPS    XMM0, XMM2
-        MAXSS     XMM0, DWORD PTR [RCX].TVPR3Buffer.FirstRow // XMM0 <- Ya
-        MOVAPS    XMM1, XMM0
-        SUBSS     XMM1, XMM2
-        MULSS     XMM1, DWORD PTR [RCX].TVPR3Buffer.K
-        ADDSS     XMM1, DWORD PTR [RCX].TVPR3Buffer.X0
-        MINSS     XMM1, [RCX].TVPR3Buffer.MaxX
-        MAXSS     XMM1, [RCX].TVPR3Buffer.MinX              // XMM1 <- Xa
-
-@Loop:
-        // End of the edge in this row
-        MOVAPS    XMM2, XMM7
-        MINSS     XMM2, DWORD PTR [RCX].TVPR3Buffer.Y1      // Yb
-        MOVAPS    XMM3, XMM2
-        SUBSS     XMM3, DWORD PTR [RCX].TVPR3Buffer.Y0
-        MULSS     XMM3, DWORD PTR [RCX].TVPR3Buffer.K
-        ADDSS     XMM3, DWORD PTR [RCX].TVPR3Buffer.X0
-        MINSS     XMM3, [RCX].TVPR3Buffer.MaxX
-        MAXSS     XMM3, [RCX].TVPR3Buffer.MinX              // Xb
-        MOVAPS    XMM4, XMM2
-        SUBSS     XMM4, XMM0
-        MULSS     XMM4, DWORD PTR [RCX].TVPR3Buffer.Sign    // D
-        MOVAPS    XMM0, XMM2                    // Next Ya
-
-        MOVAPS    XMM5, XMM1
-        MINSS     XMM5, XMM3                    // Xl
-        MAXSS     XMM1, XMM3                    // Xr
-        CVTTSS2SI EAX, XMM5                    // Column
-        CVTTSS2SI EDX, XMM1                    // LastColumn
-
-        LEA       R10D, [EAX + 1]
-        CMP       EDX, R10D
-        JG        @Wide
-
-        // One or two pixels, see AddEdge_SSE2
-        CVTSI2SS  XMM6, EAX
-        SUBSS     XMM5, XMM6
-        SUBSS     XMM1, XMM6
-        ADDSS     XMM5, XMM1
-        MULSS     XMM5, DWORD PTR [RCX].TVPR3Buffer.Half
-        MULSS     XMM5, XMM4                    // M
-        XORPS     XMM6, XMM6
-        SUBSS     XMM1, DWORD PTR [RCX].TVPR3Buffer.One
-        MAXSS     XMM1, XMM6
-        MULSS     XMM1, XMM1
-        MULSS     XMM1, [RCX].TVPR3Buffer.HalfSlope         // Q
-        SUBSS     XMM4, XMM5
-        ADDSS     XMM4, XMM1                    // D - M + Q
-        SUBSS     XMM5, XMM1
-        SUBSS     XMM5, XMM1                    // M - 2 * Q
-        ADDSS     XMM4, DWORD PTR [R8 + RAX * 4]
-        ADDSS     XMM5, DWORD PTR [R8 + RAX * 4 + 4]
-        ADDSS     XMM1, DWORD PTR [R8 + RAX * 4 + 8]
-        MOVSS     DWORD PTR [R8 + RAX * 4], XMM4
-        MOVSS     DWORD PTR [R8 + RAX * 4 + 4], XMM5
-        MOVSS     DWORD PTR [R8 + RAX * 4 + 8], XMM1
-
-        LEA       EDX, [EAX + 2]
-        SHR       EAX, BlockShift
-        SHR       EDX, BlockShift
-        MOV       BYTE PTR [R9 + RAX], 1
-        MOV       BYTE PTR [R9 + RDX], 1
-        JMP       @Next
-
-@Wide:
-        // First pixel, a triangle
-        CVTSI2SS  XMM6, R10D
-        SUBSS     XMM6, XMM5                    // F
-        MOVAPS    XMM2, XMM6
-        MULSS     XMM2, XMM2
-        MULSS     XMM2, [RCX].TVPR3Buffer.HalfSlope
-        ADDSS     XMM6, DWORD PTR [RCX].TVPR3Buffer.Half
-        MULSS     XMM6, [RCX].TVPR3Buffer.Slope
-        SUBSS     XMM6, XMM2                    // Second pixel
-        ADDSS     XMM2, DWORD PTR [R8 + RAX * 4]
-        ADDSS     XMM6, DWORD PTR [R8 + RAX * 4 + 4]
-        MOVSS     DWORD PTR [R8 + RAX * 4], XMM2
-        MOVSS     DWORD PTR [R8 + RAX * 4 + 4], XMM6
-
-        // Last pixel, all but a triangle
-        CVTSI2SS  XMM6, EDX
-        SUBSS     XMM1, XMM6
-        MULSS     XMM1, XMM1
-        MULSS     XMM1, [RCX].TVPR3Buffer.HalfSlope
-        SUBSS     XMM4, XMM1
-        SUBSS     XMM6, DWORD PTR [RCX].TVPR3Buffer.Half
-        SUBSS     XMM6, XMM5
-        MULSS     XMM6, [RCX].TVPR3Buffer.Slope
-        SUBSS     XMM4, XMM6
-        ADDSS     XMM4, DWORD PTR [R8 + RDX * 4]
-        ADDSS     XMM1, DWORD PTR [R8 + RDX * 4 + 4]
-        MOVSS     DWORD PTR [R8 + RDX * 4], XMM4
-        MOVSS     DWORD PTR [R8 + RDX * 4 + 4], XMM1
-
-        // Pixels in the middle
-        MOVSS     XMM2, [RCX].TVPR3Buffer.Slope
-        INC       R10D
-        CMP       R10D, EDX
-        JGE       @Mark
-@Middle:
-        MOVSS     XMM6, DWORD PTR [R8 + R10 * 4]
-        ADDSS     XMM6, XMM2
-        MOVSS     DWORD PTR [R8 + R10 * 4], XMM6
-        INC       R10D
-        CMP       R10D, EDX
-        JL        @Middle
-
-@Mark:
-        INC       EDX
-        SHR       EAX, BlockShift
-        SHR       EDX, BlockShift
-@MarkLoop:
-        MOV       BYTE PTR [R9 + RAX], 1
-        INC       EAX
-        CMP       EAX, EDX
-        JLE       @MarkLoop
-
-@Next:
-        MOVAPS    XMM1, XMM3                    // Next Xa
-        ADDSS     XMM7, DWORD PTR [RCX].TVPR3Buffer.One
-        ADD       R8, [RCX].TVPR3Buffer.Stride
-        ADD       R9, [RCX].TVPR3Buffer.MapStride
-        UCOMISS   XMM0, DWORD PTR [RCX].TVPR3Buffer.Y1
-        JB        @Loop
-
-{$else}
-  // EAX <- Buffer
-  // EDX <- P1
-  // ECX <- P2
-        PUSH      EBX
-        PUSH      ESI
-        PUSH      EDI
-        MOV       EBX, EAX
-
-        // Relative to the origin
-        MOVQ      XMM0, [EDX]
-        MOVQ      XMM1, [ECX]
-        MOVAPS    XMM7, [EBX].TVPR3Buffer.Origin
-        SUBPS     XMM0, XMM7
-        SUBPS     XMM1, XMM7
-
-        // Sort by Y
-        MOVSS     XMM4, DWORD PTR [EBX].TVPR3Buffer.One     // XMM4 <- Sign
-        MOVAPS    XMM2, XMM0
-        MOVAPS    XMM3, XMM1
-        SHUFPS    XMM2, XMM2, $55
-        SHUFPS    XMM3, XMM3, $55
-        UCOMISS   XMM3, XMM2
-        JAE       @Sorted
-        MOVAPS    XMM5, XMM0
-        MOVAPS    XMM0, XMM1
-        MOVAPS    XMM1, XMM5
-        MOVAPS    XMM5, XMM2
-        MOVAPS    XMM2, XMM3
-        MOVAPS    XMM3, XMM5
-        XORPS     XMM5, XMM5
-        SUBSS     XMM5, XMM4
-        MOVAPS    XMM4, XMM5
-@Sorted:                                        // XMM0 <- X0, XMM2 <- Y0, XMM1 <- X1, XMM3 <- Y1
+@Flat:
+        // Abs(DX) > DY, one row at a time. XMM3 = Abs(DX), MaxX = X1
         MOVSS     DWORD PTR [EBX].TVPR3Buffer.X0, XMM0
-        MOVSS     DWORD PTR [EBX].TVPR3Buffer.Y0, XMM2
-        MOVSS     DWORD PTR [EBX].TVPR3Buffer.Sign, XMM4
-
-        MOVAPS    XMM5, XMM0
-        MINSS     XMM5, XMM1
-        MOVSS     [EBX].TVPR3Buffer.MinX, XMM5
-        MOVAPS    XMM5, XMM0
-        MAXSS     XMM5, XMM1
-        MOVSS     [EBX].TVPR3Buffer.MaxX, XMM5
+        MOVSS     DWORD PTR [EBX].TVPR3Buffer.Y0, XMM5
+        MOVSS     DWORD PTR [EBX].TVPR3Buffer.Sign, XMM2
+        MOVAPS    XMM7, XMM0
+        MINSS     XMM7, [EBX].TVPR3Buffer.MaxX
+        MAXSS     XMM0, [EBX].TVPR3Buffer.MaxX
+        MOVSS     [EBX].TVPR3Buffer.MinX, XMM7
+        MOVSS     [EBX].TVPR3Buffer.MaxX, XMM0
 
         // K = DX / DY, Slope = Sign * DY / Abs(DX)
-        SUBSS     XMM1, XMM0                    // DX
-        MOVAPS    XMM6, XMM3
-        SUBSS     XMM6, XMM2                    // DY
-        MOVAPS    XMM5, XMM1
-        DIVSS     XMM5, XMM6
-        MOVSS     DWORD PTR [EBX].TVPR3Buffer.K, XMM5
-        ANDPS     XMM1, [EBX].TVPR3Buffer.AbsMask
-        MULSS     XMM6, XMM4
-        DIVSS     XMM6, XMM1
-        MOVSS     [EBX].TVPR3Buffer.Slope, XMM6
-        MULSS     XMM6, DWORD PTR [EBX].TVPR3Buffer.Half
-        MOVSS     [EBX].TVPR3Buffer.HalfSlope, XMM6
+        DIVSS     XMM1, XMM4
+        MOVSS     DWORD PTR [EBX].TVPR3Buffer.K, XMM1
+        MULSS     XMM4, XMM2
+        DIVSS     XMM4, XMM3
+        MOVSS     [EBX].TVPR3Buffer.Slope, XMM4
+        MULSS     XMM4, DWORD PTR [EBX].TVPR3Buffer.Half
+        MOVSS     [EBX].TVPR3Buffer.HalfSlope, XMM4
 
-        MINSS     XMM3, DWORD PTR [EBX].TVPR3Buffer.LastRow
-        MOVSS     DWORD PTR [EBX].TVPR3Buffer.Y1, XMM3
+        MINSS     XMM6, DWORD PTR [EBX].TVPR3Buffer.LastRow
+        MOVSS     DWORD PTR [EBX].TVPR3Buffer.Y1, XMM6
 
         // First row
-        CVTTSS2SI EAX, XMM2
+        CVTTSS2SI EAX, XMM5
         CMP       EAX, [EBX].TVPR3Buffer.IntFirstRow
         CMOVL     EAX, [EBX].TVPR3Buffer.IntFirstRow
         MOV       ESI, EAX
@@ -1516,16 +1441,16 @@ asm
         ADDSS     XMM7, DWORD PTR [EBX].TVPR3Buffer.One     // XMM7 <- Row + 1
 
         // Start of the edge or the band
-        MOVAPS    XMM0, XMM2
+        MOVAPS    XMM0, XMM5
         MAXSS     XMM0, DWORD PTR [EBX].TVPR3Buffer.FirstRow // XMM0 <- Ya
         MOVAPS    XMM1, XMM0
-        SUBSS     XMM1, XMM2
+        SUBSS     XMM1, XMM5
         MULSS     XMM1, DWORD PTR [EBX].TVPR3Buffer.K
         ADDSS     XMM1, DWORD PTR [EBX].TVPR3Buffer.X0
         MINSS     XMM1, [EBX].TVPR3Buffer.MaxX
         MAXSS     XMM1, [EBX].TVPR3Buffer.MinX              // XMM1 <- Xa
 
-@Loop:
+@FlatLoop:
         // End of the edge in this row
         MOVAPS    XMM2, XMM7
         MINSS     XMM2, DWORD PTR [EBX].TVPR3Buffer.Y1      // Yb
@@ -1550,7 +1475,7 @@ asm
         CMP       EDX, ECX
         JG        @Wide
 
-        // One or two pixels, see AddEdge_SSE2
+        // One or two pixels, same as in @Loop
         CVTSI2SS  XMM6, EAX
         SUBSS     XMM5, XMM6
         SUBSS     XMM1, XMM6
@@ -1578,7 +1503,7 @@ asm
         SHR       EDX, BlockShift
         MOV       BYTE PTR [EDI + EAX], 1
         MOV       BYTE PTR [EDI + EDX], 1
-        JMP       @Next
+        JMP       @NextRow
 
 @Wide:
         // First pixel, a triangle
@@ -1633,19 +1558,23 @@ asm
         CMP       EAX, EDX
         JLE       @MarkLoop
 
-@Next:
+@NextRow:
         MOVAPS    XMM1, XMM3                    // Next Xa
         ADDSS     XMM7, DWORD PTR [EBX].TVPR3Buffer.One
         ADD       ESI, [EBX].TVPR3Buffer.Stride
         ADD       EDI, [EBX].TVPR3Buffer.MapStride
         UCOMISS   XMM0, DWORD PTR [EBX].TVPR3Buffer.Y1
-        JB        @Loop
-
+        JB        @FlatLoop
+@NextEdge:
+        ADD       EBP, 8
+        DEC       DWORD PTR [ESP]
+        JNZ       @Edge
+        POP       ECX
+        POP       EBP
         POP       EDI
         POP       ESI
         POP       EBX
 {$ifend}
-        XOR       EAX, EAX
 end;
 {$ifend}
 
@@ -1658,17 +1587,16 @@ procedure AddOutsideEdge(Buffer: PVPR3Buffer; P1, P2: PFloatPoint; const ClipRec
 
   procedure Add(X1, Y1, X2, Y2: Single);
   var
-    A, B: TFloatPoint;
+    P: array[0..1] of TFloatPoint;
   begin
     // Can be horizontal after rounding to single
     if (Y1 = Y2) then
       Exit;
-    A.X := X1;
-    A.Y := Y1;
-    B.X := X2;
-    B.Y := Y2;
-    if (AddEdge(Buffer, @A, @B) <> 0) then
-      AddFlatEdge(Buffer, @A, @B);
+    P[0].X := X1;
+    P[0].Y := Y1;
+    P[1].X := X2;
+    P[1].Y := Y2;
+    AddEdges(Buffer, @P[0], 1);
   end;
 
 var
@@ -1772,17 +1700,35 @@ begin
   Add(X1, Y1, X2, Y2);
 end;
 
-// Most edges are inside. Separate function because AddOutsideEdge has to save a lot of
-// registers.
-procedure AddClippedEdge(Buffer: PVPR3Buffer; P1, P2: PFloatPoint; const ClipRect: TFloatRect);
+function IsInside(P: PFloatPoint; const ClipRect: TFloatRect): Boolean; {$IFDEF USEINLINING} inline; {$ENDIF}
 begin
-  if (P1.X >= ClipRect.Left) and (P1.X <= ClipRect.Right) and (P2.X >= ClipRect.Left) and (P2.X <= ClipRect.Right) and
-    (P1.Y >= ClipRect.Top) and (P1.Y <= ClipRect.Bottom) and (P2.Y >= ClipRect.Top) and (P2.Y <= ClipRect.Bottom) then
+  Result := (P.X >= ClipRect.Left) and (P.X <= ClipRect.Right) and (P.Y >= ClipRect.Top) and (P.Y <= ClipRect.Bottom);
+end;
+
+// Most edges are inside, add as many of them as possible at once
+procedure AddClippedEdges(Buffer: PVPR3Buffer; P: PFloatPoint; Count: Integer; const ClipRect: TFloatRect);
+var
+  Inside: Integer;
+begin
+  while (Count > 0) do
   begin
-    if (AddEdge(Buffer, P1, P2) <> 0) then
-      AddFlatEdge(Buffer, P1, P2);
-  end else
-    AddOutsideEdge(Buffer, P1, P2, ClipRect);
+    Inside := 0;
+    if (IsInside(P, ClipRect)) then
+      while (Inside < Count) and (IsInside(P + Inside + 1, ClipRect)) do
+        Inc(Inside);
+
+    if (Inside > 0) then
+    begin
+      AddEdges(Buffer, P, Inside);
+      Inc(P, Inside);
+      Dec(Count, Inside);
+    end else
+    begin
+      AddOutsideEdge(Buffer, P, P + 1, ClipRect);
+      Inc(P);
+      Dec(Count);
+    end;
+  end;
 end;
 
 
@@ -2548,26 +2494,17 @@ end;
 // All edges
 procedure TVPR3Rasterizer.AddContours(const Polygon: TVPR3Polygon; Points: PFloatPoint; Contours: PInteger);
 var
-  i, j: Integer;
+  i: Integer;
   P: PFloatPoint;
 begin
   P := Points;
   for i := 1 to Polygon.ContourCount do
   begin
     if (Polygon.Clipped) then
-      for j := 1 to Contours^ do
-      begin
-        AddClippedEdge(FBuffer, P, P + 1, Polygon.Bounds);
-        Inc(P);
-      end
+      AddClippedEdges(FBuffer, P, Contours^, Polygon.Bounds)
     else
-      for j := 1 to Contours^ do
-      begin
-        if (AddEdge(FBuffer, P, P + 1) <> 0) then
-          AddFlatEdge(FBuffer, P, P + 1);
-        Inc(P);
-      end;
-    Inc(P);
+      AddEdges(FBuffer, P, Contours^);
+    Inc(P, Contours^ + 1);
     Inc(Contours);
   end;
 end;
@@ -2582,10 +2519,9 @@ begin
   begin
     P := @Points[Polygon.BandEdges[i]];
     if (Polygon.Clipped) then
-      AddClippedEdge(FBuffer, P, P + 1, Polygon.Bounds)
+      AddClippedEdges(FBuffer, P, 1, Polygon.Bounds)
     else
-    if (AddEdge(FBuffer, P, P + 1) <> 0) then
-      AddFlatEdge(FBuffer, P, P + 1);
+      AddEdges(FBuffer, P, 1);
   end;
 end;
 
@@ -2999,16 +2935,14 @@ procedure RegisterBindings;
 begin
   Registry := NewRegistry('GR32_VPR3');
   Registry.RegisterBinding(@@CopyContour, 'CopyContour');
-  Registry.RegisterBinding(@@AddEdge, 'AddEdge');
-  Registry.RegisterBinding(@@AddFlatEdge, 'AddFlatEdge');
+  Registry.RegisterBinding(@@AddEdges, 'AddEdges');
   Registry.RegisterBinding(@@SumBlocks, 'SumBlocks');
   Registry.RegisterBinding(@@FindVisible, 'FindVisible');
   Registry.RegisterBinding(@@FindBlock, 'FindBlock');
   Registry.RegisterBinding(@@CopyNeeded, 'CopyNeeded');
 
   Registry[@@CopyContour].Add(  @CopyContour_Pas,       [isPascal]).Name := 'CopyContour_Pas';
-  Registry[@@AddEdge].Add(      @AddEdge_Pas,           [isPascal]).Name := 'AddEdge_Pas';
-  Registry[@@AddFlatEdge].Add(  @AddEdge_Pas,           [isPascal]).Name := 'AddEdge_Pas';
+  Registry[@@AddEdges].Add(     @AddEdges_Pas,          [isPascal]).Name := 'AddEdges_Pas';
   Registry[@@SumBlocks].Add(    @SumBlocks_Pas,         [isPascal]).Name := 'SumBlocks_Pas';
   Registry[@@FindVisible].Add(  @FindVisible_Pas,       [isPascal]).Name := 'FindVisible_Pas';
   Registry[@@FindBlock].Add(    @FindBlock_Pas,         [isPascal]).Name := 'FindBlock_Pas';
@@ -3016,8 +2950,7 @@ begin
 
 {$if defined(VPR3_SSE2)}
   Registry[@@CopyContour].Add(  @CopyContour_SSE2,      [isSSE2]).Name := 'CopyContour_SSE2';
-  Registry[@@AddEdge].Add(      @AddEdge_SSE2,          [isSSE2]).Name := 'AddEdge_SSE2';
-  Registry[@@AddFlatEdge].Add(  @AddFlatEdge_SSE2,      [isSSE2]).Name := 'AddFlatEdge_SSE2';
+  Registry[@@AddEdges].Add(     @AddEdges_SSE2,         [isSSE2]).Name := 'AddEdges_SSE2';
   Registry[@@SumBlocks].Add(    @SumBlocks_SSE2,        [isSSE2]).Name := 'SumBlocks_SSE2';
   Registry[@@FindVisible].Add(  @FindVisible_SSE2,      [isSSE2]).Name := 'FindVisible_SSE2';
   Registry[@@FindBlock].Add(    @FindBlock_SSE2,        [isSSE2]).Name := 'FindBlock_SSE2';
