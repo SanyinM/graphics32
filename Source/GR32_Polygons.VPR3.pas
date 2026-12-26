@@ -200,7 +200,7 @@ type
 
     property Polygons: TVPR3PolygonList read FPolygons;
   public
-    constructor Create; override;
+    constructor Create; overload; override;
     destructor Destroy; override;
 
     procedure Flush; override;
