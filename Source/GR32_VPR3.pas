@@ -209,6 +209,9 @@ type
     constructor Create;
     destructor Destroy; override;
 
+    // Allocate the buffers in advance, for polygons up to this size. Optional.
+    procedure Reserve(Width, RowCount: Integer);
+
     // Max VPR3BandHeight rows
     procedure RenderRows(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
       const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSolid: TRenderSolidProc = nil);
@@ -2691,13 +2694,12 @@ begin
   Size := NewSize;
 end;
 
-procedure TVPR3Rasterizer.SetupBand(const Polygon: TVPR3Polygon; Row, RowCount: Integer);
+procedure TVPR3Rasterizer.Reserve(Width, RowCount: Integer);
 var
   Blocks: Integer;
   Size: NativeInt;
-  i: Integer;
 begin
-  Blocks := (Polygon.Width + ExtraColumns + BlockSize - 1) shr BlockShift;
+  Blocks := (Width + ExtraColumns + BlockSize - 1) shr BlockShift;
   FBuffer.Stride := Blocks * (BlockSize * SizeOf(Single));
   // Always a zero after the last block
   FBuffer.MapStride := (Blocks + 8) and (not 7);
@@ -2720,6 +2722,13 @@ begin
     GrowBuffer(FRowMemory, FRowSize, FBuffer.Stride);
     FRow := AlignBuffer(FRowMemory);
   end;
+end;
+
+procedure TVPR3Rasterizer.SetupBand(const Polygon: TVPR3Polygon; Row, RowCount: Integer);
+var
+  i: Integer;
+begin
+  Reserve(Polygon.Width, RowCount);
 
   FBuffer.Origin[0] := Polygon.Left;
   FBuffer.Origin[1] := Polygon.Top;

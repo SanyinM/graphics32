@@ -186,6 +186,7 @@ type
     FCommands: TVPR3Commands;
     FCount: Integer;
     FWork: Double;                      // Estimate, in pixels
+    FMaxWidth: Integer;                 // Widest polygon so far
     // Being rendered
     FActivePolygons: TVPR3PolygonList;
     FActiveCommands: TVPR3Commands;
@@ -657,6 +658,7 @@ begin
     Area := Area * CostlyPixelWeight;
   FWork := FWork + PointWeight * Command.Polygon.PointCount + RowWeight * Command.Polygon.Height + Area;
 
+  FMaxWidth := Max(FMaxWidth, Command.Polygon.Width);
   Inc(FCount);
 end;
 
@@ -781,6 +783,15 @@ begin
   end;
   for i := 0 to Count - 1 do
     FWorkers[i].FBitmap := Bitmap;
+
+  // Allocate the buffers here. If all threads did it at the same time the memory manager
+  // would put them to sleep (Sleep(1)), which takes much longer than the rendering.
+  if (Count > 1) then
+    for i := 0 to Count - 1 do
+    begin
+      FWorkers[i].FRasterizer.Reserve(FMaxWidth, FBandSize);
+      FWorkers[i].GetAlphaBuffer(FMaxWidth + LCDWeightPadding);
+    end;
 end;
 
 // MinParallelPixels, or the default value if it hasn't been set
