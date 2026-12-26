@@ -51,7 +51,8 @@ uses
   1. Copy the points to a flat array and get the bounds (TVPR3PolygonList.Add).
 
   2. Split the polygon into bands of 32 rows. The buffer holds one band, one value
-     per pixel, all zero at the start.
+     per pixel, all zero at the start. Larger polygons have a list with the top and
+     bottom of every 16 edges, to skip the ones in other bands (CalcRanges).
 
   3. Split the edges into rows and pixels (AddEdges). DY is the height of the part
      inside a pixel, negative if it goes up. M is the average position, 0..1.
@@ -107,13 +108,11 @@ uses
 //------------------------------------------------------------------------------
 
 const
-  VPR3BandShift = 5;
-  VPR3BandHeight = 1 shl VPR3BandShift; // Rows per band
+  VPR3BandHeight = 32;                  // Rows per band
   CacheLineSize = 64;
 
 type
   PFloatPointArray = GR32.PFloatPointArray;
-  PIntegerArray = GR32.PIntegerArray;
 
   // A polygon in a TVPR3PolygonList
   PVPR3Polygon = ^TVPR3Polygon;
@@ -126,13 +125,20 @@ type
     ContourCount: Integer;
     Clipped: Boolean;                   // Partly outside the clip rect
     Bounds: TFloatRect;                 // Clipped
-    // Edges per band, see TVPR3Rasterizer.BuildBands
-    BandTop: Integer;                   // First row of the first band
-    BandStart: PIntegerArray;           // Band i: BandEdges[BandStart[i]..BandStart[i+1]-1]
-    BandEdges: PIntegerArray;           // Edge i: Points[i]..Points[i+1]
+    FirstRange: Integer;                // -1 = none, see AddRanges
   end;
 
-  // Polygons, all in the same two arrays
+  // RangeSize edges that follow each other
+  PVPR3Range = ^TVPR3Range;
+  TVPR3Range = record
+    // Relative to the polygon. The bits of a Single, since positive ones sort like
+    // integers. Faster on x86.
+    Top, Bottom: Integer;
+    Clipped: Integer;                   // <> 0: Partly outside the bounds
+    Padding: Integer;
+  end;
+
+  // Polygons, all in the same arrays
   TVPR3PolygonList = class
   private
     FPoints: PFloatPointArray;          // First point of a contour = last point
@@ -140,6 +146,9 @@ type
     FPointCapacity: Integer;
     FContours: array of Integer;        // Edges per contour
     FContourCount: Integer;
+    FRanges: array of TVPR3Range;
+    FRangeCount: Integer;
+    procedure AddRanges(var Polygon: TVPR3Polygon);
     procedure Grow(PointCount, ContourCount: Integer);
     procedure RemoveOutside(var Polygon: TVPR3Polygon);
   public
@@ -188,41 +197,25 @@ type
     FRowMemory: Pointer;
     FRowSize: NativeInt;
     FActive: Boolean;
-    // Memory for BuildBands
-    FBlocks: array of Pointer;
-    FBlockSizes: array of Integer;
-    FBlockIndex: Integer;
-    FBlockUsed: Integer;
     FList: TVPR3PolygonList;
 {$HINTS OFF}
     FPadding: array[0..CacheLineSize - 1] of Byte; // False sharing
 {$HINTS ON}
-    function Alloc(Size: Integer): Pointer;
     procedure ClearBuffers;
     procedure SetupBand(const Polygon: TVPR3Polygon; Row, RowCount: Integer);
-    procedure AddContours(const Polygon: TVPR3Polygon; Points: PFloatPoint; Contours: PInteger);
-    procedure AddBand(const Polygon: TVPR3Polygon; Points: PFloatPointArray; Band: Integer);
+    procedure AddContours(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; Top, Bottom: Single);
     procedure RenderBand(const Polygon: TVPR3Polygon; RowCount: Integer; const RenderSpan: TRenderSpanProc; Data: Pointer;
       const RenderSolid: TRenderSolidProc);
   public
     constructor Create;
     destructor Destroy; override;
 
-    // Optional. Sorts the edges into bands, faster when there are many of both.
-    // BandTop: First row of the first band, <= Polygon.Top.
-    // The lists can be used by other rasterizers, until ReleaseBands of this one.
-    procedure BuildBands(List: TVPR3PolygonList; var Polygon: TVPR3Polygon; BandTop: Integer);
-    procedure ReleaseBands;
-    // Worth calling BuildBands?
-    class function NeedsBands(const Polygon: TVPR3Polygon): Boolean;
-
-    // Max VPR3BandHeight rows. With UseBands (= BuildBands was called) they must also be
-    // in the same band.
-    procedure RenderRows(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; UseBands: Boolean; FirstY, LastY: Integer;
+    // Max VPR3BandHeight rows
+    procedure RenderRows(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
       const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSolid: TRenderSolidProc = nil);
 
     // The whole polygon
-    procedure RenderPolygon(List: TVPR3PolygonList; var Polygon: TVPR3Polygon; const RenderSpan: TRenderSpanProc;
+    procedure RenderPolygon(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; const RenderSpan: TRenderSpanProc;
       Data: Pointer; const RenderSolid: TRenderSolidProc = nil);
 
     procedure RenderPolyPolygon(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect;
@@ -270,12 +263,11 @@ const
   // ...and to the right of it
   ExtraColumns = 4;
 
-  // BuildBands doesn't pay off below this
-  MinBuildBands = 4;
-  MinBuildBandEdges = 16;
+  // Edges per TVPR3Range. The SSE2 code needs an even number.
+  RangeShift = 4;
+  RangeSize = 1 shl RangeShift;
 
-  MinMemoryBlockSize = 64 * 1024;
-  // Free the points and the BuildBands lists above this
+  // Free the points above this
   MaxMemorySize = 4 * 1024 * 1024;
 
 type
@@ -297,6 +289,10 @@ var
 
   // Add Count edges to the band: P[0]..P[1], P[1]..P[2], ...
   AddEdges: procedure(Buffer: PVPR3Buffer; P: PFloatPoint; Count: Integer);
+
+  // Top and bottom of every RangeSize edges. Count: Number of points - 1.
+  CalcRanges: procedure(P: PFloatPoint; Range: PVPR3Range; Count: Integer; const Bounds: TFloatRect;
+  Origin: Single);
 
   // Cumulative sum of Count blocks. Clears Src and Map.
   SumBlocks: procedure(Src, Dst: PSingleArray; Map: PByte; Count: Integer; Sum: Single);
@@ -1801,6 +1797,179 @@ end;
 
 //------------------------------------------------------------------------------
 //
+//      CalcRanges
+//
+//------------------------------------------------------------------------------
+// Range i: Points[i * RangeSize]..Points[(i + 1) * RangeSize]. The edges follow each other,
+// so with many short edges most ranges are in only one or two bands.
+//
+// A range can include the end of one contour and the start of the next. It only gets
+// larger than necessary.
+procedure CalcRanges_Pas(P: PFloatPoint; Range: PVPR3Range; Count: Integer; const Bounds: TFloatRect;
+  Origin: Single);
+var
+  i: Integer;
+  R: TFloatRect;
+begin
+  while (Count > 0) do
+  begin
+    R.TopLeft := P^;
+    R.BottomRight := P^;
+    for i := 1 to Min(RangeSize, Count) do
+    begin
+      Inc(P);
+      if (P.X < R.Left) then
+        R.Left := P.X;
+      if (P.X > R.Right) then
+        R.Right := P.X;
+      if (P.Y < R.Top) then
+        R.Top := P.Y;
+      if (P.Y > R.Bottom) then
+        R.Bottom := P.Y;
+    end;
+    Range.Clipped := Ord((R.Left < Bounds.Left) or (R.Top < Bounds.Top) or (R.Right > Bounds.Right) or (R.Bottom > Bounds.Bottom));
+    R.Top := Max(R.Top - Origin, 0);
+    R.Bottom := Max(R.Bottom - Origin, 0);
+    Range.Top := PInteger(@R.Top)^;
+    Range.Bottom := PInteger(@R.Bottom)^;
+    Inc(Range);
+    Dec(Count, RangeSize);
+  end;
+end;
+
+{$if defined(VPR3_SSE2)}
+procedure CalcRanges_SSE2(P: PFloatPoint; Range: PVPR3Range; Count: Integer; const Bounds: TFloatRect;
+  Origin: Single);
+asm
+{$if defined(TARGET_x64)}
+  // RCX <- P
+  // RDX <- Range
+  // R8D <- Count
+  // R9 <- Bounds
+  // Stack <- Origin
+  .SAVENV XMM6
+        MOVSS     XMM3, Origin
+        SHUFPS    XMM3, XMM3, 0
+        XORPS     XMM5, XMM5
+        MOVUPS    XMM6, [R9]
+        PCMPEQD   XMM4, XMM4
+        PSLLD     XMM4, 31
+        PSLLDQ    XMM4, 8
+        XORPS     XMM6, XMM4                    // XMM6 <- [-Bottom -Right Top Left]
+        MOVQ      XMM0, [RCX]
+        MOVLHPS   XMM0, XMM0                    // Min
+@Range:
+        MOVAPS    XMM1, XMM0                    // Max
+        MOV       EAX, RangeSize
+@Loop:
+        CMP       R8D, 1
+        JLE       @Last
+        MOVUPS    XMM2, [RCX + 8]
+        ADD       RCX, 16
+        MINPS     XMM0, XMM2
+        MAXPS     XMM1, XMM2
+        SUB       R8D, 2
+        SUB       EAX, 2
+        JNZ       @Loop
+        JMP       @Store
+@Last:
+        JL        @Store
+        MOVQ      XMM2, [RCX + 8]
+        MOVLHPS   XMM2, XMM2
+        MINPS     XMM0, XMM2
+        MAXPS     XMM1, XMM2
+        DEC       R8D
+@Store:
+        MOVHLPS   XMM4, XMM0
+        MINPS     XMM0, XMM4
+        MOVHLPS   XMM4, XMM1
+        MAXPS     XMM1, XMM4
+        MOVAPS    XMM4, XMM0
+        UNPCKLPS  XMM4, XMM1                    // [MaxY MinY MaxX MinX]
+        SUBPS     XMM4, XMM3
+        MAXPS     XMM4, XMM5
+        MOVHPS    [RDX], XMM4
+        MOVLHPS   XMM0, XMM1
+        PCMPEQD   XMM4, XMM4
+        PSLLD     XMM4, 31
+        PSLLDQ    XMM4, 8
+        XORPS     XMM0, XMM4                    // [-MaxY -MaxX MinY MinX]
+        CMPLTPS   XMM0, XMM6
+        MOVMSKPS  EAX, XMM0
+        MOV       [RDX + 8], EAX
+        ADD       RDX, 16
+        MOVHLPS   XMM0, XMM2                    // Last point = first of the next range
+        MOVLHPS   XMM0, XMM0
+        TEST      R8D, R8D
+        JG        @Range
+{$else}
+  // EAX <- P
+  // EDX <- Range
+  // ECX <- Count
+        PUSH      EBX
+        MOV       EBX, Bounds
+        MOVUPS    XMM6, [EBX]
+        PCMPEQD   XMM4, XMM4
+        PSLLD     XMM4, 31
+        PSLLDQ    XMM4, 8
+        XORPS     XMM6, XMM4                    // XMM6 <- [-Bottom -Right Top Left]
+        MOVSS     XMM3, Origin
+        SHUFPS    XMM3, XMM3, 0
+        XORPS     XMM5, XMM5
+        MOVQ      XMM0, [EAX]
+        MOVLHPS   XMM0, XMM0                    // Min
+@Range:
+        MOVAPS    XMM1, XMM0                    // Max
+        MOV       EBX, RangeSize
+@Loop:
+        CMP       ECX, 1
+        JLE       @Last
+        MOVUPS    XMM2, [EAX + 8]
+        ADD       EAX, 16
+        MINPS     XMM0, XMM2
+        MAXPS     XMM1, XMM2
+        SUB       ECX, 2
+        SUB       EBX, 2
+        JNZ       @Loop
+        JMP       @Store
+@Last:
+        JL        @Store
+        MOVQ      XMM2, [EAX + 8]
+        MOVLHPS   XMM2, XMM2
+        MINPS     XMM0, XMM2
+        MAXPS     XMM1, XMM2
+        DEC       ECX
+@Store:
+        MOVHLPS   XMM4, XMM0
+        MINPS     XMM0, XMM4
+        MOVHLPS   XMM4, XMM1
+        MAXPS     XMM1, XMM4
+        MOVAPS    XMM4, XMM0
+        UNPCKLPS  XMM4, XMM1                    // [MaxY MinY MaxX MinX]
+        SUBPS     XMM4, XMM3
+        MAXPS     XMM4, XMM5
+        MOVHPS    [EDX], XMM4
+        MOVLHPS   XMM0, XMM1
+        PCMPEQD   XMM4, XMM4
+        PSLLD     XMM4, 31
+        PSLLDQ    XMM4, 8
+        XORPS     XMM0, XMM4                    // [-MaxY -MaxX MinY MinX]
+        CMPLTPS   XMM0, XMM6
+        MOVMSKPS  EBX, XMM0
+        MOV       [EDX + 8], EBX
+        ADD       EDX, 16
+        MOVHLPS   XMM0, XMM2                    // Last point = first of the next range
+        MOVLHPS   XMM0, XMM0
+        TEST      ECX, ECX
+        JG        @Range
+        POP       EBX
+{$ifend}
+end;
+{$ifend}
+
+
+//------------------------------------------------------------------------------
+//
 //      SumBlocks
 //
 //------------------------------------------------------------------------------
@@ -2271,6 +2440,7 @@ procedure TVPR3PolygonList.Clear;
 begin
   FPointCount := 0;
   FContourCount := 0;
+  FRangeCount := 0;
 
   // Don't hold on to too much memory
   if (FPointCapacity > MaxMemorySize div SizeOf(TFloatPoint)) then
@@ -2278,6 +2448,7 @@ begin
     FreeMem(FPoints);
     FPoints := nil;
     FPointCapacity := 0;
+    FRanges := nil;
   end;
 end;
 
@@ -2285,6 +2456,8 @@ procedure TVPR3PolygonList.Remove(const Polygon: TVPR3Polygon);
 begin
   FPointCount := Polygon.FirstPoint;
   FContourCount := Polygon.FirstContour;
+  if (Polygon.FirstRange >= 0) then
+    FRangeCount := Polygon.FirstRange;
 end;
 
 procedure TVPR3PolygonList.Grow(PointCount, ContourCount: Integer);
@@ -2351,6 +2524,19 @@ begin
 
   Polygon.ContourCount := Contour - Polygon.FirstContour;
   Polygon.PointCount := (PByte(Dst) - PByte(@FPoints[Polygon.FirstPoint])) div SizeOf(TFloatPoint);
+end;
+
+procedure TVPR3PolygonList.AddRanges(var Polygon: TVPR3Polygon);
+var
+  Count: Integer;
+begin
+  Count := (Polygon.PointCount + RangeSize - 1) shr RangeShift;
+  if (FRangeCount + Count > Length(FRanges)) then
+    SetLength(FRanges, Max(FRangeCount + Count, Length(FRanges) * 2));
+  Polygon.FirstRange := FRangeCount;
+  Inc(FRangeCount, Count);
+  CalcRanges(@FPoints[Polygon.FirstPoint], @FRanges[Polygon.FirstRange], Polygon.PointCount - 1,
+    Polygon.Bounds, Polygon.Top);
 end;
 
 function TVPR3PolygonList.Add(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect;
@@ -2426,9 +2612,6 @@ begin
   Polygon.Top := RoundDown(MinY);
   Polygon.Width := RoundUp(MaxX) - Polygon.Left;
   Polygon.Height := RoundUp(MaxY) - Polygon.Top;
-  Polygon.BandTop := 0;
-  Polygon.BandStart := nil;
-  Polygon.BandEdges := nil;
 
   if (Polygon.Clipped) then
   begin
@@ -2436,6 +2619,10 @@ begin
     if (Polygon.ContourCount = 0) then
       Exit;
   end;
+
+  Polygon.FirstRange := -1;
+  if (Polygon.Clipped) or ((Polygon.Height > VPR3BandHeight) and (Polygon.PointCount > 2 * RangeSize)) then
+    AddRanges(Polygon);
 
   Inc(FPointCount, Polygon.PointCount);
   Inc(FContourCount, Polygon.ContourCount);
@@ -2477,11 +2664,7 @@ begin
 end;
 
 destructor TVPR3Rasterizer.Destroy;
-var
-  i: Integer;
 begin
-  for i := 0 to High(FBlocks) do
-    FreeMem(FBlocks[i]);
   FreeMem(FRowMemory);
   FreeMem(FMapMemory);
   FreeMem(FValuesMemory);
@@ -2559,37 +2742,33 @@ end;
 
 //------------------------------------------------------------------------------
 
-// All edges
-procedure TVPR3Rasterizer.AddContours(const Polygon: TVPR3Polygon; Points: PFloatPoint; Contours: PInteger);
+// Edges in rows Top..Bottom-1. AddEdges ignores the others in the same range.
+procedure TVPR3Rasterizer.AddContours(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; Top, Bottom: Single);
 var
-  i: Integer;
-  P: PFloatPoint;
+  i, Edge, First, Last: Integer;
+  Points: PFloatPointArray;
+  Range: PVPR3Range;
 begin
-  P := Points;
-  for i := 1 to Polygon.ContourCount do
+  Points := @List.FPoints[Polygon.FirstPoint];
+  Edge := 0;
+  for i := Polygon.FirstContour to Polygon.FirstContour + Polygon.ContourCount - 1 do
   begin
-    if (Polygon.Clipped) then
-      AddClippedEdges(FBuffer, P, Contours^, Polygon.Bounds)
+    Last := Edge + List.FContours[i];
+    if (Polygon.FirstRange < 0) then
+      AddEdges(FBuffer, @Points[Edge], Last - Edge)
     else
-      AddEdges(FBuffer, P, Contours^);
-    Inc(P, Contours^ + 1);
-    Inc(Contours);
-  end;
-end;
-
-// Only the edges in the list of the band
-procedure TVPR3Rasterizer.AddBand(const Polygon: TVPR3Polygon; Points: PFloatPointArray; Band: Integer);
-var
-  i: Integer;
-  P: PFloatPoint;
-begin
-  for i := Polygon.BandStart[Band] to Polygon.BandStart[Band + 1] - 1 do
-  begin
-    P := @Points[Polygon.BandEdges[i]];
-    if (Polygon.Clipped) then
-      AddClippedEdges(FBuffer, P, 1, Polygon.Bounds)
-    else
-      AddEdges(FBuffer, P, 1);
+      while (Edge < Last) do
+      begin
+        First := Edge;
+        Range := @List.FRanges[Polygon.FirstRange + Edge shr RangeShift];
+        Edge := Min((Edge or (RangeSize - 1)) + 1, Last);
+        if (Range.Top < PInteger(@Bottom)^) and (Range.Bottom > PInteger(@Top)^) then
+          if (Range.Clipped <> 0) then
+            AddClippedEdges(FBuffer, @Points[First], Edge - First, Polygon.Bounds)
+          else
+            AddEdges(FBuffer, @Points[First], Edge - First);
+      end;
+    Edge := Last + 1;
   end;
 end;
 
@@ -2758,7 +2937,7 @@ end;
 
 //------------------------------------------------------------------------------
 
-procedure TVPR3Rasterizer.RenderRows(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; UseBands: Boolean; FirstY, LastY: Integer;
+procedure TVPR3Rasterizer.RenderRows(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
   const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSolid: TRenderSolidProc);
 var
   RowCount: Integer;
@@ -2781,11 +2960,7 @@ begin
   try
     SetupBand(Polygon, FirstY - Polygon.Top, RowCount);
 
-    if (UseBands) then
-      AddBand(Polygon, List.FPoints, (FirstY - Polygon.BandTop) shr VPR3BandShift)
-    else
-      AddContours(Polygon, @List.FPoints[Polygon.FirstPoint], @List.FContours[Polygon.FirstContour]);
-
+    AddContours(List, Polygon, FirstY - Polygon.Top, LastY + 1 - Polygon.Top);
     RenderBand(Polygon, RowCount, RenderSpan, Data, RenderSolid);
 
     Completed := True;
@@ -2798,181 +2973,17 @@ end;
 
 //------------------------------------------------------------------------------
 
-function TVPR3Rasterizer.Alloc(Size: Integer): Pointer;
-begin
-  Size := (Size + 15) and (not 15);
-  while (FBlockIndex < Length(FBlocks)) and (FBlockUsed + Size > FBlockSizes[FBlockIndex]) do
-  begin
-    Inc(FBlockIndex);
-    FBlockUsed := 0;
-  end;
-
-  if (FBlockIndex = Length(FBlocks)) then
-  begin
-    SetLength(FBlocks, FBlockIndex + 1);
-    SetLength(FBlockSizes, FBlockIndex + 1);
-    FBlockSizes[FBlockIndex] := 0;
-    FBlocks[FBlockIndex] := nil;
-    GetMem(FBlocks[FBlockIndex], Max(Size, MinMemoryBlockSize));
-    FBlockSizes[FBlockIndex] := Max(Size, MinMemoryBlockSize);
-  end;
-
-  Result := PByte(FBlocks[FBlockIndex]) + FBlockUsed;
-  Inc(FBlockUsed, Size);
-end;
-
-procedure TVPR3Rasterizer.ReleaseBands;
-var
-  i, Size: Integer;
-begin
-  FBlockIndex := 0;
-  FBlockUsed := 0;
-
-  // Don't hold on to too much memory
-  Size := 0;
-  for i := 0 to High(FBlocks) do
-  begin
-    Inc(Size, FBlockSizes[i]);
-    if (Size > MaxMemorySize) then
-    begin
-      for Size := i to High(FBlocks) do
-        FreeMem(FBlocks[Size]);
-      SetLength(FBlocks, i);
-      SetLength(FBlockSizes, i);
-      break;
-    end;
-  end;
-end;
-
-//------------------------------------------------------------------------------
-
-class function TVPR3Rasterizer.NeedsBands(const Polygon: TVPR3Polygon): Boolean;
-begin
-  Result := (Polygon.Height > MinBuildBands * VPR3BandHeight) and (Polygon.PointCount > MinBuildBandEdges);
-end;
-
-procedure TVPR3Rasterizer.BuildBands(List: TVPR3PolygonList; var Polygon: TVPR3Polygon; BandTop: Integer);
-var
-  Points: PFloatPointArray;
-  BandCount, Offset: Integer;
-  Top, Height: Single;
-  Start, Edges: PIntegerArray;
-  Pass, i, j, Edge, Band, FirstBand, LastBand: Integer;
-  Y1, Y2, Y: Single;
-begin
-  (*
-  ** Three bands, four edges:
-  **
-  **    Band 0    | 0    \ 1
-  **    ----------|-------\-----------------
-  **    Band 1    |        \       / 2
-  **    ----------|---------------/---------
-  **    Band 2    |              /     | 3
-  **
-  **                 Band 0   Band 1   Band 2
-  **    BandEdges    0 1      0 1 2    0 2 3
-  **    BandStart    0        2        5        8
-  **
-  ** An edge is listed in every band it passes through.
-  *)
-
-  Points := List.FPoints;
-  Offset := Polygon.Top - BandTop;
-  BandCount := (Offset + Polygon.Height + VPR3BandHeight - 1) shr VPR3BandShift;
-  Top := Polygon.Top;
-  Height := Polygon.Height;
-
-  Start := Alloc((BandCount + 2) * SizeOf(Integer));
-  FillChar(Start^, (BandCount + 2) * SizeOf(Integer), 0);
-  Edges := nil;
-
-  // Counting sort, keeps the order of the edges. Pass 0 counts in Start[Band + 2], pass 1
-  // inserts at Start[Band + 1], which ends up as the start of the next band.
-  for Pass := 0 to 1 do
-  begin
-    if (Pass = 1) then
-    begin
-      for Band := 2 to BandCount + 1 do
-        Inc(Start[Band], Start[Band - 1]);
-      Edges := Alloc(Start[BandCount + 1] * SizeOf(Integer));
-    end;
-
-    Edge := Polygon.FirstPoint;
-    for i := 0 to Polygon.ContourCount - 1 do
-    begin
-      Y2 := Points[Edge].Y - Top;
-      for j := 1 to List.FContours[Polygon.FirstContour + i] do
-      begin
-        Y1 := Y2;
-        Y2 := Points[Edge + 1].Y - Top;
-
-        if (Y1 <> Y2) then
-        begin
-          if (Y1 < Y2) then
-            Y := Y1
-          else
-            Y := Y2;
-          if (Y < Height) then
-          begin
-            if (Y > 0) then
-              FirstBand := (Truncate(Y) + Offset) shr VPR3BandShift
-            else
-              FirstBand := Offset shr VPR3BandShift;
-
-            if (Y1 < Y2) then
-              Y := Y2
-            else
-              Y := Y1;
-            if (Y > 0) then
-            begin
-              if (Y < Height) then
-                LastBand := (Truncate(Y) + Offset) shr VPR3BandShift
-              else
-                LastBand := BandCount - 1;
-
-              for Band := FirstBand to LastBand do
-              begin
-                if (Pass = 1) then
-                  Edges[Start[Band + 1]] := Edge;
-                Inc(Start[Band + 2 - Pass]);
-              end;
-            end;
-          end;
-        end;
-        Inc(Edge);
-      end;
-      Inc(Edge);
-    end;
-  end;
-
-  Polygon.BandTop := BandTop;
-  Polygon.BandEdges := Edges;
-  Polygon.BandStart := Start;
-end;
-
-//------------------------------------------------------------------------------
-
-procedure TVPR3Rasterizer.RenderPolygon(List: TVPR3PolygonList; var Polygon: TVPR3Polygon;
+procedure TVPR3Rasterizer.RenderPolygon(List: TVPR3PolygonList; const Polygon: TVPR3Polygon;
   const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSolid: TRenderSolidProc);
 var
   Y, Bottom: Integer;
-  UseBands: Boolean;
 begin
-  UseBands := NeedsBands(Polygon);
-  try
-    if (UseBands) then
-      BuildBands(List, Polygon, Polygon.Top);
-
-    Y := Polygon.Top;
-    Bottom := Polygon.Top + Polygon.Height;
-    while (Y < Bottom) do
-    begin
-      RenderRows(List, Polygon, UseBands, Y, Y + VPR3BandHeight - 1, RenderSpan, Data, RenderSolid);
-      Inc(Y, VPR3BandHeight);
-    end;
-  finally
-    if (UseBands) then
-      ReleaseBands;
+  Y := Polygon.Top;
+  Bottom := Polygon.Top + Polygon.Height;
+  while (Y < Bottom) do
+  begin
+    RenderRows(List, Polygon, Y, Y + VPR3BandHeight - 1, RenderSpan, Data, RenderSolid);
+    Inc(Y, VPR3BandHeight);
   end;
 end;
 
@@ -3004,6 +3015,7 @@ begin
   Registry := NewRegistry('GR32_VPR3');
   Registry.RegisterBinding(@@CopyContour, 'CopyContour');
   Registry.RegisterBinding(@@AddEdges, 'AddEdges');
+  Registry.RegisterBinding(@@CalcRanges, 'CalcRanges');
   Registry.RegisterBinding(@@SumBlocks, 'SumBlocks');
   Registry.RegisterBinding(@@FindVisible, 'FindVisible');
   Registry.RegisterBinding(@@FindBlock, 'FindBlock');
@@ -3011,6 +3023,7 @@ begin
 
   Registry[@@CopyContour].Add(  @CopyContour_Pas,       [isPascal]).Name := 'CopyContour_Pas';
   Registry[@@AddEdges].Add(     @AddEdges_Pas,          [isPascal]).Name := 'AddEdges_Pas';
+  Registry[@@CalcRanges].Add(   @CalcRanges_Pas,        [isPascal]).Name := 'CalcRanges_Pas';
   Registry[@@SumBlocks].Add(    @SumBlocks_Pas,         [isPascal]).Name := 'SumBlocks_Pas';
   Registry[@@FindVisible].Add(  @FindVisible_Pas,       [isPascal]).Name := 'FindVisible_Pas';
   Registry[@@FindBlock].Add(    @FindBlock_Pas,         [isPascal]).Name := 'FindBlock_Pas';
@@ -3019,6 +3032,7 @@ begin
 {$if defined(VPR3_SSE2)}
   Registry[@@CopyContour].Add(  @CopyContour_SSE2,      [isSSE2]).Name := 'CopyContour_SSE2';
   Registry[@@AddEdges].Add(     @AddEdges_SSE2,         [isSSE2]).Name := 'AddEdges_SSE2';
+  Registry[@@CalcRanges].Add(   @CalcRanges_SSE2,       [isSSE2]).Name := 'CalcRanges_SSE2';
   Registry[@@SumBlocks].Add(    @SumBlocks_SSE2,        [isSSE2]).Name := 'SumBlocks_SSE2';
   Registry[@@FindVisible].Add(  @FindVisible_SSE2,      [isSSE2]).Name := 'FindVisible_SSE2';
   Registry[@@FindBlock].Add(    @FindBlock_SSE2,        [isSSE2]).Name := 'FindBlock_SSE2';

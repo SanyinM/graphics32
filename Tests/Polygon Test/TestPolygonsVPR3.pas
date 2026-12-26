@@ -364,7 +364,7 @@ procedure TTestVPR3Rasterizer.ManyEdges;
 var
   i: Integer;
 begin
-  // Enough edges for BuildBands
+  // Enough edges for CalcRanges
   RandSeed := 5;
   for i := 0 to 19 do
   begin
