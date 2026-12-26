@@ -2048,7 +2048,8 @@ var
 begin
   W := (X - P1.X) / (P2.X - P1.X);
   Result.X := X;
-  Result.Y := P1.Y + W * (P2.Y - P1.Y);
+  // Rounding errors of very large coordinates must not move the point outside the edge
+  Result.Y := EnsureRange(P1.Y + W * (P2.Y - P1.Y), Min(P1.Y, P2.Y), Max(P1.Y, P2.Y));
 end;
 
 function InterpolateY(Y: TFloat; const P1, P2: TFloatPoint): TFloatPoint; overload;
@@ -2057,7 +2058,7 @@ var
 begin
   W := (Y - P1.Y) / (P2.Y - P1.Y);
   Result.Y := Y;
-  Result.X := P1.X + W * (P2.X - P1.X);
+  Result.X := EnsureRange(P1.X + W * (P2.X - P1.X), Min(P1.X, P2.X), Max(P1.X, P2.X));
 end;
 
 function GetCode(const P: TFloatPoint; const R: TFloatRect): Integer; overload; {$IFDEF USEINLINING}inline;{$ENDIF}
@@ -2146,6 +2147,14 @@ begin
   for I := 0 to N - 1 do
   begin
     Code := GetCode(Points[I], ClipRect);
+    // NaN and infinity can't be clipped. Those points are never inside.
+    if (Code <> 15) and
+      ((PInteger(@Points[I].X)^ and $7F800000 = $7F800000) or (PInteger(@Points[I].Y)^ and $7F800000 = $7F800000)) then
+    begin
+      X := 0;
+      Y := 0;
+      break;
+    end;
     Codes[I] := Code;
     X := X and Code;
     Y := Y or Code;

@@ -12,6 +12,8 @@ type
   published
     procedure RoundRect_MissingPoint;
     procedure RoundRect_NoArc;
+    procedure ClipPolygon_NotFinite;
+    procedure ClipPolygon_LargeCoordinates;
   end;
 
   TTestVPR = class(TTestCase)
@@ -325,6 +327,72 @@ begin
 
   var Bounds := PolygonBounds(RoundedRectangle);
   Check(Rect = Bounds);
+end;
+
+procedure TTestVectorUtilsIssues.ClipPolygon_NotFinite;
+const
+  Values: array[0..2] of Single = (NaN, Infinity, NegInfinity);
+begin
+  // ClipPolygon used to write outside its buffers.
+  var ClipRect := FloatRect(0, 0, 100, 100);
+
+  // Comparing with NaN raises an exception in older versions of Delphi
+  var SavedMask := SetExceptionMask([exInvalidOp, exDenormalized, exZeroDivide, exOverflow, exUnderflow, exPrecision]);
+  try
+
+    for var Value in Values do
+    begin
+      var Points: TArrayOfFloatPoint;
+      SetLength(Points, 8);
+      for var i := 0 to High(Points) do
+        if (Odd(i)) then
+          Points[i] := FloatPoint(50, 150)
+        else
+          Points[i] := FloatPoint(50, -50);
+
+      Points[0] := FloatPoint(-50, Value);
+      CheckEquals(0, Length(ClipPolygon(Points, ClipRect)));
+
+      Points[0] := FloatPoint(Value, -50);
+      CheckEquals(0, Length(ClipPolygon(Points, ClipRect)));
+    end;
+
+  finally
+    SetExceptionMask(SavedMask);
+  end;
+end;
+
+procedure TTestVectorUtilsIssues.ClipPolygon_LargeCoordinates;
+const
+  Values: array[0..3] of Single = (1E9, 1E12, 1E30, 3E38);
+
+  function RandomValue(Large: Single): Single;
+  begin
+    if (Random(4) = 0) then
+      Result := Large * (2 * Random - 1)
+    else
+      Result := 300 * Random - 100;
+  end;
+
+begin
+  // Rounding errors moved the new points outside the edges, and ClipPolygon wrote outside
+  // its buffers.
+  var ClipRect := FloatRect(0, 0, 100, 100);
+
+  RandSeed := 0;
+  for var Value in Values do
+    for var i := 1 to 1000 do
+    begin
+      var Points: TArrayOfFloatPoint;
+      SetLength(Points, 3 + Random(6));
+      for var j := 0 to High(Points) do
+        Points[j] := FloatPoint(RandomValue(Value), RandomValue(Value));
+
+      for var Point in ClipPolygon(Points, ClipRect) do
+        if (Point.X < ClipRect.Left) or (Point.X > ClipRect.Right) or
+          (Point.Y < ClipRect.Top) or (Point.Y > ClipRect.Bottom) then
+          Fail(Format('Point outside clip rect: %g, %g', [Point.X, Point.Y]));
+    end;
 end;
 
 procedure TTestPolygonRasterizerIssues.SetUp;
