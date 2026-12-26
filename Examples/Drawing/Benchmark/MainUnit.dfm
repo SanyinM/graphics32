@@ -164,6 +164,20 @@ object MainForm: TMainForm
         Hint = 'Enable batching for renderers that support it'
         Caption = 'Enable batching'
         TabOrder = 6
+        OnClick = ThreadSettingsChange
+      end
+      object CbxRenderWhileRecording: TCheckBox
+        Left = 14
+        Top = 157
+        Width = 167
+        Height = 19
+        Hint = 
+          'Start rendering before the whole batch has been recorded, for th' +
+          'e renderers that support it'
+        Caption = 'Render while recording'
+        Checked = True
+        State = cbChecked
+        TabOrder = 7
       end
       object CbxAutoThreads: TCheckBox
         Left = 190
@@ -174,7 +188,7 @@ object MainForm: TMainForm
         Caption = 'Auto threads'
         Checked = True
         State = cbChecked
-        TabOrder = 7
+        TabOrder = 8
         OnClick = ThreadSettingsChange
       end
       object SpinThreads: TSpinEdit
@@ -185,7 +199,7 @@ object MainForm: TMainForm
         Hint = 'Number of threads, for the renderers that support threads'
         MaxValue = 64
         MinValue = 1
-        TabOrder = 8
+        TabOrder = 9
         Value = 4
       end
       object SpinBatch: TSpinEdit
@@ -196,7 +210,7 @@ object MainForm: TMainForm
         Hint = 'Number of times the test is drawn in each batch'
         MaxValue = 10000
         MinValue = 1
-        TabOrder = 9
+        TabOrder = 10
         Value = 100
       end
     end
