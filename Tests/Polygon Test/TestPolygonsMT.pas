@@ -15,10 +15,11 @@ uses
   TestFramework,
   GR32,
   GR32_Polygons,
+  GR32_Polygons.Threading,
   GR32_Polygons.MT;
 
 type
-  TPolygonRenderer32VPRMTClass = class of TPolygonRenderer32VPRMT;
+  TPolygonRenderer32MTClass = class of TCustomPolygonRenderer32MT;
 
   TShape = record
     Points: TArrayOfArrayOfFloatPoint;
@@ -34,10 +35,10 @@ type
   TCustomTestPolygonsMT = class(TTestCase)
   private
     FReferenceClass: TPolygonRenderer32Class;
-    FRendererClass: TPolygonRenderer32VPRMTClass;
+    FRendererClass: TPolygonRenderer32MTClass;
     FExpected: TBitmap32;
     FActual: TBitmap32;
-    FRenderer: TPolygonRenderer32VPRMT;
+    FRenderer: TCustomPolygonRenderer32MT;
     FFiller: TCustomPolygonFiller;
   protected
     procedure SetUp; override;
@@ -51,10 +52,10 @@ type
     // VPR3 can start rendering before EndDraw
     procedure SetRenderWhileRecording(Value: Boolean);
 
-    property Renderer: TPolygonRenderer32VPRMT read FRenderer;
+    property Renderer: TCustomPolygonRenderer32MT read FRenderer;
   public
     property ReferenceClass: TPolygonRenderer32Class read FReferenceClass write FReferenceClass;
-    property RendererClass: TPolygonRenderer32VPRMTClass read FRendererClass write FRendererClass;
+    property RendererClass: TPolygonRenderer32MTClass read FRendererClass write FRendererClass;
   end;
 
   // Tests for all the multi-threaded renderers
@@ -270,7 +271,7 @@ begin
     DrawShape(Renderer, Scene[i]);
 end;
 
-procedure DrawBatch(Renderer: TPolygonRenderer32VPRMT; const Scene: TScene);
+procedure DrawBatch(Renderer: TCustomPolygonRenderer32MT; const Scene: TScene);
 begin
   Renderer.BeginDraw;
   try
@@ -297,7 +298,7 @@ end;
 type
   TRenderThread = class(TThread)
   private
-    FRenderer: TPolygonRenderer32VPRMT;
+    FRenderer: TCustomPolygonRenderer32MT;
     FBitmap: TBitmap32;
     FExpected: TBitmap32;
     FScene: TScene;
@@ -307,13 +308,13 @@ type
   protected
     procedure Execute; override;
   public
-    constructor Create(RendererClass: TPolygonRenderer32VPRMTClass; UseThreadPool: Boolean; AExpected: TBitmap32;
+    constructor Create(RendererClass: TPolygonRenderer32MTClass; UseThreadPool: Boolean; AExpected: TBitmap32;
       const AScene, AFailingScene: TScene; AIterations: Integer);
     destructor Destroy; override;
     property Error: string read FError;
   end;
 
-constructor TRenderThread.Create(RendererClass: TPolygonRenderer32VPRMTClass; UseThreadPool: Boolean;
+constructor TRenderThread.Create(RendererClass: TPolygonRenderer32MTClass; UseThreadPool: Boolean;
   AExpected: TBitmap32; const AScene, AFailingScene: TScene; AIterations: Integer);
 begin
   inherited Create(True);
@@ -475,10 +476,10 @@ begin
   FActual.Clear(BackgroundColor);
   Instance := BaseClass.Create(FActual);
   try
-    CheckEquals(Renderer.BandHeight, TPolygonRenderer32VPRMT(Instance).BandHeight, 'BandHeight');
-    CheckEquals(Renderer.MaxBatchSize, TPolygonRenderer32VPRMT(Instance).MaxBatchSize, 'MaxBatchSize');
-    CheckEquals(Renderer.MaxMemory, TPolygonRenderer32VPRMT(Instance).MaxMemory, 'MaxMemory');
-    DrawBatch(TPolygonRenderer32VPRMT(Instance), Scene);
+    CheckEquals(Renderer.BandHeight, TCustomPolygonRenderer32MT(Instance).BandHeight, 'BandHeight');
+    CheckEquals(Renderer.MaxBatchSize, TCustomPolygonRenderer32MT(Instance).MaxBatchSize, 'MaxBatchSize');
+    CheckEquals(Renderer.MaxMemory, TCustomPolygonRenderer32MT(Instance).MaxMemory, 'MaxMemory');
+    DrawBatch(TCustomPolygonRenderer32MT(Instance), Scene);
   finally
     Instance.Free;
   end;
@@ -1078,7 +1079,7 @@ end;
 procedure TTestPolygonsMTRecording.FreedInsideBatch;
 var
   Scene: TScene;
-  Other: TPolygonRenderer32VPRMT;
+  Other: TCustomPolygonRenderer32MT;
   i: Integer;
 begin
   // The destructor renders the rest. The thread pool must be available afterwards.
@@ -1105,7 +1106,7 @@ end;
 procedure TTestPolygonsMTRecording.TwoRenderers;
 var
   Scene: TScene;
-  Other: TPolygonRenderer32VPRMT;
+  Other: TCustomPolygonRenderer32MT;
   Bitmap: TBitmap32;
   i, j: Integer;
 begin
@@ -1174,7 +1175,7 @@ const
 
   procedure Draw(Bitmap: TBitmap32; Left: TFloat);
   var
-    LCD: TPolygonRenderer32VPRMT;
+    LCD: TCustomPolygonRenderer32MT;
   begin
     Bitmap.Clear(clWhite32);
     // A new renderer, since the threads keep their buffers
@@ -1303,13 +1304,13 @@ type
   TPolygonsMTTestSuite = class(TTestSuite)
   private
     FReferenceClass: TPolygonRenderer32Class;
-    FRendererClass: TPolygonRenderer32VPRMTClass;
+    FRendererClass: TPolygonRenderer32MTClass;
   public
-    constructor Create(AReferenceClass: TPolygonRenderer32Class; ARendererClass: TPolygonRenderer32VPRMTClass);
+    constructor Create(AReferenceClass: TPolygonRenderer32Class; ARendererClass: TPolygonRenderer32MTClass);
     procedure AddTest(ATest: ITest); override;
   end;
 
-constructor TPolygonsMTTestSuite.Create(AReferenceClass: TPolygonRenderer32Class; ARendererClass: TPolygonRenderer32VPRMTClass);
+constructor TPolygonsMTTestSuite.Create(AReferenceClass: TPolygonRenderer32Class; ARendererClass: TPolygonRenderer32MTClass);
 begin
   inherited Create(ARendererClass.ClassName);
   FReferenceClass := AReferenceClass;
@@ -1330,7 +1331,7 @@ procedure InitializeTestSuites;
 var
   TestSuite: TTestSuite;
 
-  procedure AddRenderer(ReferenceClass: TPolygonRenderer32Class; RendererClass: TPolygonRenderer32VPRMTClass;
+  procedure AddRenderer(ReferenceClass: TPolygonRenderer32Class; RendererClass: TPolygonRenderer32MTClass;
     SpecialTests: TTestCaseClass);
   var
     RendererTestSuite: TPolygonsMTTestSuite;

@@ -6,6 +6,7 @@ VPR3 is an anti-aliased polygon rasterizer. It calculates the exact coverage of 
 |---|---|
 | `GR32_VPR3` | The rasterizer: `TVPR3PolygonList`, `TVPR3Rasterizer` |
 | `GR32_Polygons.VPR3` | The renderers |
+| `GR32_Polygons.Threading` | The thread pool, and the base class of the multi-threaded renderers |
 
 | Renderer | Replaces |
 |---|---|
