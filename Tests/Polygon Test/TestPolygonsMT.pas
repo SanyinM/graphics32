@@ -48,6 +48,8 @@ type
     procedure DrawExpected(const Scene: TScene);
     // Draw the scene in one batch and compare the result with DrawExpected
     procedure CheckBatch(const Msg: string; const Scene: TScene);
+    // VPR3 can start rendering before EndDraw
+    procedure SetRenderWhileRecording(Value: Boolean);
 
     property Renderer: TPolygonRenderer32VPRMT read FRenderer;
   public
@@ -92,6 +94,18 @@ type
     procedure SimultaneousFillerExceptions;
   end;
 
+  // Tests for the renderers that can render while the polygons are being recorded
+  TTestPolygonsMTRecording = class(TCustomTestPolygonsMT)
+  published
+    procedure SamePixels;
+    procedure StartsBeforeEndDraw;
+    procedure FlushWaits;
+    procedure FillersStartedOnce;
+    procedure ContinueAfterException;
+    procedure FreedInsideBatch;
+    procedure TwoRenderers;
+  end;
+
   // Tests for the LCD renderers
   TTestPolygonsMTLCD = class(TCustomTestPolygonsMT)
   published
@@ -126,6 +140,7 @@ type
   private
     FFailRow: Integer;
     FActive: Integer;
+    FStarted: Integer;
     procedure DoFillLine(Dst: PColor32; DstX, DstY, Length: Integer; AlphaValues: PColor32; CombineMode: TCombineMode);
   protected
     function GetFillLine: TFillLineEvent; override;
@@ -135,12 +150,14 @@ type
 
     property FailRow: Integer read FFailRow write FFailRow;
     property Active: Integer read FActive; // BeginRendering calls without a matching EndRendering
+    property Started: Integer read FStarted; // BeginRendering calls
   end;
 
 procedure TFailingFiller.BeginRendering;
 begin
   inherited;
   Inc(FActive);
+  Inc(FStarted);
 end;
 
 procedure TFailingFiller.EndRendering;
@@ -426,6 +443,12 @@ begin
   CheckSameBitmap(FExpected, FActual, Msg);
 end;
 
+procedure TCustomTestPolygonsMT.SetRenderWhileRecording(Value: Boolean);
+begin
+  if (Renderer is TPolygonRenderer32VPR3MT) then
+    TPolygonRenderer32VPR3MT(Renderer).RenderWhileRecording := Value;
+end;
+
 //------------------------------------------------------------------------------
 //
 //      TTestPolygonsMT
@@ -590,6 +613,7 @@ procedure TTestPolygonsMT.RenderedByEndDraw;
 var
   Scene: TScene;
 begin
+  SetRenderWhileRecording(False);
   Scene := MakeMixedScene(60, 7);
   FExpected.Clear(BackgroundColor);
   FActual.Clear(BackgroundColor);
@@ -653,6 +677,8 @@ begin
   Renderer.MaxBatchSize := Size;
   CheckBatch('MaxBatchSize', Scene);
 
+  SetRenderWhileRecording(False);
+
   // The first batch must be rendered when it is full. All the shapes must be visible, since
   // the renderer doesn't have to record the others
   RandSeed := 12;
@@ -689,6 +715,8 @@ begin
     CheckBatch(Format('MaxMemory=%d', [Limit]), Scene);
     CheckBatch(Format('MaxMemory=%d, small batch', [Limit]), MakeMixedScene(50, 13));
   end;
+
+  SetRenderWhileRecording(False);
 
   // Part of the batch must be rendered before EndDraw if there is a limit
   Empty := TBitmap32.Create(BitmapWidth, BitmapHeight);
@@ -867,6 +895,254 @@ begin
       Threads[i].Free;
     for i := 0 to High(Fillers) do
       Fillers[i].Free;
+  end;
+end;
+
+//------------------------------------------------------------------------------
+//
+//      TTestPolygonsMTRecording
+//
+//------------------------------------------------------------------------------
+procedure TTestPolygonsMTRecording.SamePixels;
+const
+  MinPixels: array[0..3] of Integer = (0, 5000, 100000, -1);
+var
+  Scene: TScene;
+  Mode: TCombineMode;
+  i, j, k: Integer;
+begin
+  for Mode := Low(TCombineMode) to High(TCombineMode) do
+  begin
+    FExpected.CombineMode := Mode;
+    FActual.CombineMode := Mode;
+    Scene := MakeMixedScene(400, 30 + Ord(Mode), FFiller);
+    DrawExpected(Scene);
+
+    for i := 0 to High(MinPixels) do
+      for j := 1 to 10 do
+      begin
+        Renderer.MinParallelPixels := MinPixels[i];
+        FActual.Clear(BackgroundColor);
+        Renderer.BeginDraw;
+        try
+          for k := 0 to High(Scene) do
+          begin
+            DrawShape(Renderer, Scene[k]);
+            // Let the threads finish now and then, or fall asleep
+            if (k mod 50 = j) then
+              Sleep(j mod 3);
+          end;
+        finally
+          Renderer.EndDraw;
+        end;
+        CheckSameBitmap(FExpected, FActual, Format('MinParallelPixels=%d, batch %d', [MinPixels[i], j]));
+      end;
+  end;
+end;
+
+procedure TTestPolygonsMTRecording.StartsBeforeEndDraw;
+var
+  Scene: TScene;
+  i: Integer;
+begin
+  SetLength(Scene, 1);
+  Scene[0] := MakeShape(PolyPolygon(Circle(160, 120, 100, 100)), clRed32);
+  DrawExpected(Scene);
+  FActual.Clear(BackgroundColor);
+
+  Renderer.BeginDraw;
+  try
+    DrawScene(Renderer, Scene);
+    i := 0;
+    while (i < 5000) and (not SameBitmap(FExpected, FActual)) do
+    begin
+      Sleep(1);
+      Inc(i);
+    end;
+    CheckSameBitmap(FExpected, FActual, 'Before EndDraw');
+  finally
+    Renderer.EndDraw;
+  end;
+  CheckSameBitmap(FExpected, FActual, 'After EndDraw');
+end;
+
+procedure TTestPolygonsMTRecording.FlushWaits;
+var
+  Scene: TScene;
+  i, j: Integer;
+begin
+  // Nothing may be rendered after Flush
+  Scene := MakeMixedScene(60, 34, FFiller);
+  DrawExpected(Scene);
+  Renderer.BeginDraw;
+  try
+    for i := 1 to 200 do
+    begin
+      FActual.Clear(BackgroundColor);
+      for j := 0 to High(Scene) do
+        DrawShape(Renderer, Scene[j]);
+      Renderer.Flush;
+      CheckSameBitmap(FExpected, FActual, Format('Flush %d', [i]));
+    end;
+  finally
+    Renderer.EndDraw;
+  end;
+end;
+
+procedure TTestPolygonsMTRecording.FillersStartedOnce;
+var
+  Fillers: array[0..4] of TFailingFiller;
+  Scene: TScene;
+  i, j, Expected: Integer;
+begin
+  // The LCD renderers ignore the filler
+  Expected := Ord(not (Renderer is TPolygonRenderer32VPR3LCDMT));
+
+  FillChar(Fillers, SizeOf(Fillers), 0);
+  try
+    for i := 0 to High(Fillers) do
+    begin
+      Fillers[i] := TFailingFiller.Create;
+      Fillers[i].FailRow := -1; // Never
+    end;
+    Scene := MakeMixedScene(300, 35);
+    for i := 0 to High(Scene) do
+      Scene[i].Filler := Fillers[(i * 7) mod Length(Fillers)];
+
+    for i := 1 to 20 do
+    begin
+      CheckBatch(Format('Batch %d', [i]), Scene);
+      for j := 0 to High(Fillers) do
+      begin
+        // DrawExpected starts them once per polygon
+        CheckEquals(0, Fillers[j].Active, 'EndRendering was not called');
+        Fillers[j].FStarted := 0;
+      end;
+      DrawBatch(Renderer, Scene);
+      for j := 0 to High(Fillers) do
+      begin
+        CheckEquals(Expected, Fillers[j].Started, 'BeginRendering calls');
+        CheckEquals(0, Fillers[j].Active, 'EndRendering was not called');
+      end;
+    end;
+  finally
+    Renderer.Filler := nil;
+    for i := 0 to High(Fillers) do
+      Fillers[i].Free;
+  end;
+end;
+
+procedure TTestPolygonsMTRecording.ContinueAfterException;
+var
+  Filler: TFailingFiller;
+  Scene: TScene;
+  i, j, Errors: Integer;
+begin
+  // The caller can handle the exception and draw the rest of the batch
+  Filler := TFailingFiller.Create;
+  try
+    Filler.FailRow := 120;
+    for i := 1 to 50 do
+    begin
+      Scene := MakeMixedScene(100, 50 + i, Filler);
+      Errors := 0;
+      Renderer.BeginDraw;
+      try
+        for j := 0 to High(Scene) do
+          try
+            DrawShape(Renderer, Scene[j]);
+          except
+            on E: EFillerError do
+              Inc(Errors);
+          end;
+      finally
+        try
+          Renderer.EndDraw;
+        except
+          on E: EFillerError do
+            Inc(Errors);
+        end;
+      end;
+      // The LCD renderers ignore the filler
+      CheckEquals(not (Renderer is TPolygonRenderer32VPR3LCDMT), Errors > 0, 'Exception');
+      CheckEquals(0, Filler.Active, 'EndRendering was not called');
+
+      CheckBatch(Format('After batch %d', [i]), MakeMixedScene(50, 38, FFiller));
+    end;
+  finally
+    Renderer.Filler := nil;
+    Filler.Free;
+  end;
+end;
+
+procedure TTestPolygonsMTRecording.FreedInsideBatch;
+var
+  Scene: TScene;
+  Other: TPolygonRenderer32VPRMT;
+  i: Integer;
+begin
+  // The destructor renders the rest. The thread pool must be available afterwards.
+  Scene := MakeMixedScene(50, 36, FFiller);
+  DrawExpected(Scene);
+  for i := 1 to 50 do
+  begin
+    FActual.Clear(BackgroundColor);
+    Other := RendererClass.Create;
+    try
+      Other.Bitmap := FActual;
+      Other.ThreadCount := 4;
+      Other.MinParallelPixels := 0;
+      Other.BeginDraw;
+      DrawScene(Other, Scene);
+    finally
+      Other.Free;
+    end;
+    CheckSameBitmap(FExpected, FActual, Format('Renderer %d', [i]));
+  end;
+  StartsBeforeEndDraw;
+end;
+
+procedure TTestPolygonsMTRecording.TwoRenderers;
+var
+  Scene: TScene;
+  Other: TPolygonRenderer32VPRMT;
+  Bitmap: TBitmap32;
+  i, j: Integer;
+begin
+  // Two batches at the same time in one thread. Only one of them can use the pool.
+  Scene := MakeMixedScene(100, 37, FFiller);
+  DrawExpected(Scene);
+  Bitmap := TBitmap32.Create(BitmapWidth, BitmapHeight);
+  try
+    Other := RendererClass.Create;
+    try
+      Other.Bitmap := Bitmap;
+      Other.ThreadCount := 4;
+      Other.MinParallelPixels := 0;
+      for i := 1 to 20 do
+      begin
+        FActual.Clear(BackgroundColor);
+        Bitmap.Clear(BackgroundColor);
+        Renderer.BeginDraw;
+        Other.BeginDraw;
+        try
+          for j := 0 to High(Scene) do
+          begin
+            DrawShape(Renderer, Scene[j]);
+            DrawShape(Other, Scene[j]);
+          end;
+        finally
+          Other.EndDraw;
+          Renderer.EndDraw;
+        end;
+        CheckSameBitmap(FExpected, FActual, 'First renderer');
+        CheckSameBitmap(FExpected, Bitmap, 'Second renderer');
+      end;
+    finally
+      Other.Free;
+    end;
+  finally
+    Bitmap.Free;
   end;
 end;
 
@@ -1063,6 +1339,8 @@ var
     TestSuite.AddSuite(RendererTestSuite);
     RendererTestSuite.AddTests(TTestPolygonsMT);
     RendererTestSuite.AddTests(SpecialTests);
+    if (RendererClass.InheritsFrom(TPolygonRenderer32VPR3MT)) then
+      RendererTestSuite.AddTests(TTestPolygonsMTRecording);
   end;
 
 begin

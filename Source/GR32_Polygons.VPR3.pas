@@ -130,6 +130,14 @@ type
 //
 //   3) Larger polygons have the top and bottom of every 16 edges, so a thread can skip
 //      most of the edges in other bands.
+//
+//   4) The threads don't wait for EndDraw. As soon as they are idle and there is enough
+//      to do, they render what has been recorded so far (a chunk). Meanwhile the next
+//      polygons are recorded in a second list. See RenderWhileRecording.
+//
+// So the bitmap can change at any time between BeginDraw and EndDraw. Call Flush before
+// accessing, resizing or freeing it. An exception in a filler can also be raised by
+// PolyPolygonFS, not only by EndDraw.
 //------------------------------------------------------------------------------
 type
   TRoundingModes = record
@@ -151,6 +159,8 @@ type
     ClipLeft, ClipRight: Integer;
   end;
 
+  TVPR3Commands = array of TVPR3Command;
+
   // One per thread
   TVPR3Worker = class
   private
@@ -170,10 +180,17 @@ type
 
   TPolygonRenderer32VPR3MT = class(TPolygonRenderer32VPRMT)
   private
+    FRenderWhileRecording: Boolean;
+    // Being recorded
     FPolygons: TVPR3PolygonList;
-    FCommands: array of TVPR3Command;
+    FCommands: TVPR3Commands;
     FCount: Integer;
     FWork: Double;                      // Estimate, in pixels
+    // Being rendered
+    FActivePolygons: TVPR3PolygonList;
+    FActiveCommands: TVPR3Commands;
+    FChunkActive: Boolean;              // Started by StartChunk
+    FFillers: TList;                    // Fillers in use until the end of the batch
     FChangedRect: TRect;                // For Bitmap.Changed after the batch
     FWorkers: array of TVPR3Worker;
     // Flush state
@@ -186,7 +203,14 @@ type
     FRounding: TRoundingModes;          // From the thread that called Flush
 
     procedure AddCommand(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect);
+    procedure BeginFillers;
+    procedure EndFillers;
     procedure BuildBands;
+    procedure PrepareWorkers(Count: Integer);
+    function EnoughWork(DefaultPixels: Integer): Boolean;
+    procedure ActivateList;
+    procedure StartChunk;
+    procedure FinishChunk;
     procedure RenderBands(Index: Integer);
     procedure RenderSerial;
     procedure RenderBatch;
@@ -206,6 +230,12 @@ type
 
     procedure PolyPolygonFS(const Points: TArrayOfArrayOfFloatPoint;
       const ClipRect: TFloatRect); override;
+
+    // Start rendering before EndDraw. Much faster for text and small shapes.
+    // False = The bitmap doesn't change before the batch is rendered.
+    // Needs the thread pool, see UseThreadPool. If MinParallelPixels is set it's also the
+    // smallest amount of work to start with.
+    property RenderWhileRecording: Boolean read FRenderWhileRecording write FRenderWhileRecording;
   end;
 
   TPolygonRenderer32VPR3LCDMT = class(TPolygonRenderer32VPR3MT)
@@ -239,6 +269,8 @@ type
 const
   // Default value of MinParallelPixels
   DefaultMinParallelPixels = 32768;
+  // The same for a chunk. Waking the threads too often costs more than it saves.
+  DefaultMinChunkPixels = 250000;
 
   // Rough costs, 1 = a solid pixel
   PointWeight = 64;                     // A vertex
@@ -285,19 +317,6 @@ begin
   if (GetSSERoundMode <> Modes.SSE) then
     SetSSERoundMode(Modes.SSE);
 {$ifend}
-end;
-
-//------------------------------------------------------------------------------
-
-function ComparePointers(A, B: Pointer): Integer;
-begin
-  if (NativeUInt(A) < NativeUInt(B)) then
-    Result := -1
-  else
-  if (NativeUInt(A) > NativeUInt(B)) then
-    Result := 1
-  else
-    Result := 0;
 end;
 
 //------------------------------------------------------------------------------
@@ -556,7 +575,10 @@ constructor TPolygonRenderer32VPR3MT.Create;
 begin
   inherited Create;
   BandHeight := VPR3BandHeight;
+  FRenderWhileRecording := True;
   FPolygons := TVPR3PolygonList.Create;
+  FActivePolygons := TVPR3PolygonList.Create;
+  FFillers := TList.Create;
 end;
 
 destructor TPolygonRenderer32VPR3MT.Destroy;
@@ -570,6 +592,8 @@ begin
       FWorkers[i].Free;
     FWorkers := nil;
     FPolygons.Free;
+    FActivePolygons.Free;
+    FFillers.Free;
     inherited;
   end;
 end;
@@ -652,13 +676,53 @@ end;
 //------------------------------------------------------------------------------
 
 procedure TPolygonRenderer32VPR3MT.PolyPolygonFS(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect);
+var
+  PointCount: Integer;
 begin
   AddCommand(Points, ClipRect);
 
+  if (FRenderWhileRecording) and (FBatchLevel > 0) and (FCount > 0) then
+    StartChunk;
+
   // No BeginDraw: Batch of one
+  PointCount := FPolygons.PointCount + FActivePolygons.PointCount;
   if (FBatchLevel = 0) or (FCount >= MaxBatchSize) or
-    ((MaxMemory > 0) and (FPolygons.PointCount div (1024 * 1024 div SizeOf(TFloatPoint)) >= MaxMemory)) then
+    ((MaxMemory > 0) and (PointCount div (1024 * 1024 div SizeOf(TFloatPoint)) >= MaxMemory)) then
     Flush;
+end;
+
+//------------------------------------------------------------------------------
+
+// Each filler is only started once per batch, even if it's used in several chunks
+procedure TPolygonRenderer32VPR3MT.BeginFillers;
+var
+  i: Integer;
+  Filler, Previous: TCustomPolygonFiller;
+begin
+  Previous := nil;
+  for i := 0 to FCount - 1 do
+  begin
+    // Usually nil or the same as the previous one
+    Filler := FCommands[i].Filler;
+    if (Filler <> nil) and (Filler <> Previous) and (FFillers.IndexOf(Filler) = -1) then
+    begin
+      Filler.BeginRendering;
+      FFillers.Add(Filler);
+    end;
+    Previous := Filler;
+  end;
+end;
+
+procedure TPolygonRenderer32VPR3MT.EndFillers;
+var
+  i: Integer;
+begin
+  try
+    for i := 0 to FFillers.Count - 1 do
+      TCustomPolygonFiller(FFillers[i]).EndRendering;
+  finally
+    FFillers.Clear;
+  end;
 end;
 
 //------------------------------------------------------------------------------
@@ -715,6 +779,53 @@ end;
 
 //------------------------------------------------------------------------------
 
+// Workers are kept between batches
+procedure TPolygonRenderer32VPR3MT.PrepareWorkers(Count: Integer);
+var
+  i: Integer;
+begin
+  i := Length(FWorkers);
+  if (i < Count) then
+    SetLength(FWorkers, Count);
+  while (i < Count) do
+  begin
+    FWorkers[i] := TVPR3Worker.Create;
+    Inc(i);
+  end;
+  for i := 0 to Count - 1 do
+    FWorkers[i].FBitmap := Bitmap;
+end;
+
+// MinParallelPixels, or the default value if it hasn't been set
+function TPolygonRenderer32VPR3MT.EnoughWork(DefaultPixels: Integer): Boolean;
+begin
+  if (MinParallelPixels >= 0) then
+    DefaultPixels := MinParallelPixels;
+  Result := (FWork >= DefaultPixels);
+end;
+
+// Pass the recorded polygons to RenderBands, and start a new list
+procedure TPolygonRenderer32VPR3MT.ActivateList;
+var
+  Polygons: TVPR3PolygonList;
+  Commands: TVPR3Commands;
+begin
+  Polygons := FPolygons;
+  FPolygons := FActivePolygons;
+  FActivePolygons := Polygons;
+
+  Commands := FCommands;
+  FCommands := FActiveCommands;
+  FActiveCommands := Commands;
+
+  FCount := 0;
+  FWork := 0;
+  FNextBand := 0;
+  FRounding := GetRoundingModes;
+end;
+
+//------------------------------------------------------------------------------
+
 // Runs in all threads, until there are no more bands
 procedure TPolygonRenderer32VPR3MT.RenderBands(Index: Integer);
 var
@@ -731,9 +842,9 @@ begin
     Y := FBandTop + Band * FBandSize;
     for i := FBandStart[Band] to FBandStart[Band + 1] - 1 do
     begin
-      Command := @FCommands[FBandItems[i]];
+      Command := @FActiveCommands[FBandItems[i]];
       Worker.FCommand := Command;
-      Worker.FRasterizer.RenderRows(FPolygons, Command.Polygon, Y, Y + FBandSize - 1,
+      Worker.FRasterizer.RenderRows(FActivePolygons, Command.Polygon, Y, Y + FBandSize - 1,
         Command.RenderSpan, Worker, Command.RenderSolid);
     end;
     Band := AtomicAdd(FNextBand, 1);
@@ -758,18 +869,64 @@ end;
 
 //------------------------------------------------------------------------------
 
+// Let the threads render the recorded polygons, if they have nothing else to do
+procedure TPolygonRenderer32VPR3MT.StartChunk;
+var
+  ThreadCount: Integer;
+begin
+  if (not EnoughWork(DefaultMinChunkPixels)) then
+    Exit;
+
+  if (FChunkActive) then
+  begin
+    // The chunks must be rendered one after the other. Keep recording.
+    if (FNextBand < FBandCount) or (WorkersActive) then
+      Exit;
+    FinishChunk;
+  end;
+
+  ThreadCount := GetEffectiveThreadCount;
+  if (ThreadCount < 2) or (not AcquireWorkers(ThreadCount)) then
+    Exit;
+  try
+    BeginFillers;
+    BuildBands;
+    PrepareWorkers(ThreadCount);
+  except
+    ReleaseWorkers;
+    raise;
+  end;
+
+  ActivateList;
+  FChunkActive := True;
+  StartWorkers(ThreadCount, RenderBands);
+end;
+
+// Help with the remaining bands, and wait for the other threads. Raises the exception if
+// one of them failed.
+procedure TPolygonRenderer32VPR3MT.FinishChunk;
+begin
+  if (not FChunkActive) then
+    Exit;
+
+  FChunkActive := False;
+  try
+    FinishWorkers;
+  finally
+    FActivePolygons.Clear;
+  end;
+end;
+
+//------------------------------------------------------------------------------
+
 procedure TPolygonRenderer32VPR3MT.RenderBatch;
 var
-  i, ThreadCount: Integer;
-  Threshold: Integer;
+  ThreadCount: Integer;
 begin
   // Not worth it for small batches
-  ThreadCount := GetEffectiveThreadCount;
-  Threshold := MinParallelPixels;
-  if (Threshold < 0) then
-    Threshold := DefaultMinParallelPixels;
-  if (FWork < Threshold) then
-    ThreadCount := 1;
+  ThreadCount := 1;
+  if (EnoughWork(DefaultMinParallelPixels)) then
+    ThreadCount := GetEffectiveThreadCount;
 
   if (ThreadCount > 1) then
   begin
@@ -777,22 +934,11 @@ begin
     ThreadCount := Min(ThreadCount, FBandCount);
   end;
 
-  // Workers are kept between batches
-  i := Length(FWorkers);
-  if (i < ThreadCount) then
-    SetLength(FWorkers, ThreadCount);
-  while (i < ThreadCount) do
-  begin
-    FWorkers[i] := TVPR3Worker.Create;
-    Inc(i);
-  end;
-  for i := 0 to ThreadCount - 1 do
-    FWorkers[i].FBitmap := Bitmap;
+  PrepareWorkers(ThreadCount);
 
   if (ThreadCount > 1) then
   begin
-    FNextBand := 0;
-    FRounding := GetRoundingModes;
+    ActivateList;
     RunWorkers(ThreadCount, RenderBands);
   end else
     RenderSerial;
@@ -800,56 +946,29 @@ end;
 
 procedure TPolygonRenderer32VPR3MT.Flush;
 var
-  i, Active: Integer;
-  Fillers: TList;
   R: TRect;
 begin
-  if (FCount = 0) then
+  if (FCount = 0) and (not FChunkActive) then
     Exit;
 
   R := FChangedRect;
-  Fillers := nil;
-  Active := 0;
   try
-    // Collect the fillers. Usually nil or the same as the previous one.
-    for i := 0 to FCount - 1 do
-      if (FCommands[i].Filler <> nil) and ((i = 0) or (FCommands[i].Filler <> FCommands[i - 1].Filler)) then
-      begin
-        if (Fillers = nil) then
-          Fillers := TList.Create;
-        Fillers.Add(FCommands[i].Filler);
-      end;
+    FinishChunk;
 
-    if (Fillers <> nil) then
+    if (FCount > 0) then
     begin
-      Fillers.Sort(ComparePointers);
-      for i := Fillers.Count - 1 downto 1 do
-        if (Fillers[i] = Fillers[i - 1]) then
-          Fillers[i] := nil;
-      Fillers.Pack;
-
-      while (Active < Fillers.Count) do
-      begin
-        TCustomPolygonFiller(Fillers[Active]).BeginRendering;
-        Inc(Active);
-      end;
+      BeginFillers;
+      RenderBatch;
     end;
-
-    RenderBatch;
 
   finally
     // Reset, also after an exception
     FCount := 0;
     FWork := 0;
     FPolygons.Clear;
+    FActivePolygons.Clear;
     FillChar(FChangedRect, SizeOf(FChangedRect), 0);
-
-    try
-      for i := 0 to Active - 1 do
-        TCustomPolygonFiller(Fillers[i]).EndRendering;
-    finally
-      Fillers.Free;
-    end;
+    EndFillers;
   end;
 
   if (R.Left < R.Right) then
