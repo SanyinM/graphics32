@@ -976,6 +976,7 @@ asm
         OR        BYTE PTR [R9 + RAX], R11B
         OR        BYTE PTR [R9 + RDX], R11B
         SHR       R11D, 8
+        JZ        @NextEdge                     // The edge ends here
         ADD       R8, R10
         ADD       R9, [RCX].TVPR3Buffer.MapStride
 
@@ -1417,6 +1418,7 @@ asm
         OR        BYTE PTR [EDI + EAX], CL
         OR        BYTE PTR [EDI + EDX], CL
         SHR       ECX, 8
+        JZ        @NextEdge                     // The edge ends here
         ADD       ESI, [EBX].TVPR3Buffer.Stride
         ADD       EDI, [EBX].TVPR3Buffer.MapStride
 
