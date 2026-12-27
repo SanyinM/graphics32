@@ -31,12 +31,12 @@
 <text x="500" y="258" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">RenderBand</text>
 <text x="500" y="276" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#656d76" text-anchor="middle">sums the marked blocks and clears them</text>
 <rect x="698" y="80" width="142" height="56" fill="#e3edfe" stroke="#2f6feb" stroke-width="1" rx="5"/>
-<text x="769" y="102" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">RenderSpan</text>
+<text x="769" y="102" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">Span</text>
 <text x="769" y="120" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#656d76" text-anchor="middle">pixels near an edge</text>
 <line x1="658" y1="108" x2="691" y2="108" stroke="#656d76" stroke-width="1.5"/>
 <polygon points="696,108 688.8,104.52 688.8,111.48" fill="#656d76"/>
 <rect x="698" y="156" width="142" height="56" fill="#d5efdb" stroke="#3fa45b" stroke-width="1" rx="5"/>
-<text x="769" y="178" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">RenderSolid</text>
+<text x="769" y="178" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">Solid span</text>
 <text x="769" y="196" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#656d76" text-anchor="middle">inside, one color</text>
 <line x1="658" y1="184" x2="691" y2="184" stroke="#656d76" stroke-width="1.5"/>
 <polygon points="696,184 688.8,180.52 688.8,187.48" fill="#656d76"/>

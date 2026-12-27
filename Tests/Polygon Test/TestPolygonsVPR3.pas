@@ -199,12 +199,19 @@ begin
     StoreValue(PCoverageInfo(Data)^, X, DstY, Span.Values[X - Span.LowX]);
 end;
 
-procedure StoreSolid(Data: Pointer; X1, X2, DstY: Integer; Winding: Integer);
+procedure StoreSpans(Data: Pointer; Span: PVPR3Span; SpanCount: Integer; Values: PSingleArray; ValueCount: Integer);
 var
-  X: Integer;
+  i, X: Integer;
 begin
-  for X := X1 to X2 do
-    StoreValue(PCoverageInfo(Data)^, X, DstY, Winding);
+  for i := 0 to SpanCount - 1 do
+  begin
+    for X := 0 to Abs(Span.Count) - 1 do
+      if (Span.Count < 0) then
+        StoreValue(PCoverageInfo(Data)^, Span.X + X, Span.Y, Span.Values^)
+      else
+        StoreValue(PCoverageInfo(Data)^, Span.X + X, Span.Y, PSingleArray(Span.Values)[X]);
+    Inc(Span);
+  end;
 end;
 
 procedure FailingSpan(Data: Pointer; const Span: TValueSpan; DstY: Integer);
@@ -279,7 +286,7 @@ begin
     FillChar(Info.Rendered, SizeOf(Info.Rendered), 0);
     Info.ClipRect := MakeRect(ClipRect, rrOutside);
     if (Solid) then
-      FRasterizer.RenderPolyPolygon(Points, ClipRect, StoreSpan, Info, StoreSolid)
+      FRasterizer.RenderPolyPolygon(Points, ClipRect, StoreSpan, Info, StoreSpans)
     else
       FRasterizer.RenderPolyPolygon(Points, ClipRect, StoreSpan, Info);
 
@@ -479,7 +486,7 @@ begin
       Info.Error := '';
       FillChar(Info.Rendered, SizeOf(Info.Rendered), 0);
       Info.ClipRect := MakeRect(BitmapRect, rrOutside);
-      FRasterizer.RenderPolyPolygon(PolyPolygon(Points), BitmapRect, StoreSpan, Info, StoreSolid);
+      FRasterizer.RenderPolyPolygon(PolyPolygon(Points), BitmapRect, StoreSpan, Info, StoreSpans);
       CheckEquals('', Info.Error, Format('Polygon %d', [i]));
 
       CheckCoverage(Format('After polygon %d', [i]), PolyPolygon(RandomPoints(5)), BitmapRect, Odd(i));

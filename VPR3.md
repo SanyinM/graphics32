@@ -55,13 +55,21 @@ Most pixels of a large shape aren't near an edge. To avoid reading them there is
 
 ![Blocks of a ring](docs/images/vpr3-map.svg)
 
-`RenderBand` goes through the map row by row:
+`RenderBand` goes through the map row by row, and divides the rows into spans:
 
-* **Marked blocks** are summed, cleared and rendered with `RenderSpan`.
-* **Gaps** between marked blocks have the same coverage everywhere. If it's zero they are skipped, otherwise they are filled with a single color with `RenderSolid`.
+* **Marked blocks** are summed and cleared. The coverage is stored.
+* **Gaps** between marked blocks have the same coverage everywhere. If it's zero they are skipped, otherwise they become a solid span with a single value.
 * **Short gaps**, less than 4 blocks, are treated as if they were marked. It's not worth splitting the span.
 
-> **Note:** The coverage of a gap isn't always a whole number, e.g. in the top row of a rectangle that starts in the middle of a pixel. Gaps like that go through `RenderSpan`. So do all gaps if there is a filler, or if the combine mode is `cmMerge`.
+> **Note:** The coverage of a gap isn't always a whole number, e.g. in the top row of a rectangle that starts in the middle of a pixel. The pixels of such gaps are stored like the others. So are all gaps if there is a filler, or if the combine mode is `cmMerge`.
+
+Most spans are only a few pixels wide, so calling several functions for each of them would take longer than the pixels. For a solid color nothing is drawn until the whole band has been summed:
+
+1. The coverage of all spans is stored in one array, one span after the other.
+2. The whole array is converted to alpha with a single call.
+3. The spans are blended in a simple loop (`RenderSpans`).
+
+If there is a lot to store this is done several times per band, so the values stay in the L1 cache. Fillers and the LCD renderers still get one span at a time (`RenderSpan`).
 
 ## 4. Clipping
 
@@ -108,13 +116,14 @@ TPolygonRenderer32VPR3.PolyPolygonFS
       │     ├─ AddEdges         the edges that are inside
       │     └─ AddOutsideEdge   moves the outer parts to the border
       └─ RenderBand
-         ├─ FindBlock           next marked block
+         ├─ FindRuns            marked blocks of a row, with the short gaps
          ├─ SumBlocks           sum and clear
-         ├─ RenderBlocks        trims the ends, calls RenderSpan
-         └─ RenderSolid
+         ├─ SolidWinding        is the coverage of the gap a whole number?
+         ├─ RenderSpans         solid colors, all spans at once
+         └─ RenderVisible       fillers and LCD, trims the ends, calls RenderSpan
 ```
 
-`CopyContour`, `CopyNeeded`, `CalcRanges`, `AddEdges`, `SumBlocks`, `FindVisible` and `FindBlock` have a Pascal and an SSE2 version, see [CPU Feature Detection](docs/guide/cpu-feature-detection.md). Only the Pascal versions are used with FPC.
+`CopyContour`, `CopyNeeded`, `CalcRanges`, `AddEdges`, `SumBlocks`, `FindVisible`, `FindRuns` and `SolidWinding` have a Pascal and an SSE2 version, see [CPU Feature Detection](docs/guide/cpu-feature-detection.md). Only the Pascal versions are used with FPC.
 
 ## Usage
 
@@ -206,6 +215,17 @@ The table was measured before `RenderWhileRecording` was added, and with an olde
 | Splines | 4-14 % |
 | Ellipses, thin and thick lines | -2 to 5 % |
 
+Rendering all spans of a band at once was added later. The gain for VPR3 and VPR3MT, with prepared polygons (100 per batch, 734 x 353 and 1920 x 1080 pixels, Win32 and Win64):
+
+| Test | Faster |
+|---|---:|
+| Ellipses | 5-12 % |
+| Thin lines | 10-21 % |
+| Thick lines | 13-23 % |
+| Splines | 10-15 % |
+| Text | -3 to 6 % |
+| Small circles | 2-11 % |
+
 **Memory**, peak in KB, 1920 x 1080 pixels, Win64:
 
 | Scene | VPR | VPR3 | VPRMT | VPR3MT |
@@ -214,6 +234,8 @@ The table was measured before `RenderWhileRecording` was added, and with an olde
 | 1 polygon, 1000 random points | 5687 | 297 | 5996 | 1746 |
 | 100 ellipses | 63 | 331 | 3758 | 2044 |
 | 100 texts | 415 | 282 | 15447 | 7922 |
+
+The array for the spans of a band, added later, needs about 50 KB more for VPR3 and 200-400 KB more for VPR3MT with 6 threads.
 
 ## Good to know
 

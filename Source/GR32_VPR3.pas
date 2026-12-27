@@ -69,11 +69,16 @@ uses
 
   4. Mark the touched blocks in a map. One byte per block of 8 pixels.
 
-  5. Render the rows (RenderBand). Only marked blocks are summed and cleared. All
+  5. Sum the rows (RenderBand). Only marked blocks are summed and cleared. All
      pixels between two marked blocks have the same coverage, nearly always a whole
-     number (the winding number). Zero is skipped, the rest goes to RenderSolid.
-     It's not a whole number when a horizontal edge passes there, e.g. at the top
-     of a rectangle. Then the pixels go through RenderSpan like the others.
+     number (the winding number). Zero is skipped, the rest is a solid span with a
+     single value. It's not a whole number when a horizontal edge passes there, e.g.
+     at the top of a rectangle. Then the pixels are stored like the others.
+
+     Nothing is drawn until the whole band has been summed (or the buffer is full).
+     Alpha is then calculated with a single call, and the spans are blended one after
+     the other. Most spans are short, so doing all this span by span takes longer than
+     the pixels.
 
   6. The buffer is all zeros again, ready for the next band or polygon.
 
@@ -181,6 +186,17 @@ type
     RowCount: Integer;
   end;
 
+  // Part of a row
+  TVPR3Span = record
+    X, Y, Count: Integer;
+    Values: PSingle;                    // One value for all pixels if Count < 0
+  end;
+  PVPR3Span = ^TVPR3Span;
+
+  // For solid colors: Many spans at once, much faster than one by one
+  TVPR3SpansProc = procedure(Data: Pointer; Span: PVPR3Span; SpanCount: Integer; Values: PSingleArray;
+    ValueCount: Integer);
+
   // Not thread safe, use one per thread
   TVPR3Rasterizer = class
   private
@@ -192,9 +208,11 @@ type
     FMap: PByte;                        // All zero between calls
     FMapMemory: Pointer;
     FMapSize: NativeInt;
-    FRow: PSingleArray;                 // Coverage of a row
+    FRow: PSingleArray;                 // Coverage of the spans, one after the other
     FRowMemory: Pointer;
     FRowSize: NativeInt;
+    FSpans: PVPR3Span;                  // Stored after FRuns
+    FRuns: PInteger;                    // Runs of a row, stored after FRow
     FActive: Boolean;
     FList: TVPR3PolygonList;
 {$HINTS OFF}
@@ -204,7 +222,7 @@ type
     procedure SetupBand(const Polygon: TVPR3Polygon; Row, RowCount: Integer);
     procedure AddContours(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; Top, Bottom: Single);
     procedure RenderBand(const Polygon: TVPR3Polygon; RowCount: Integer; const RenderSpan: TRenderSpanProc; Data: Pointer;
-      const RenderSolid: TRenderSolidProc);
+      const RenderSpans: TVPR3SpansProc);
   public
     constructor Create;
     destructor Destroy; override;
@@ -214,14 +232,14 @@ type
 
     // Max VPR3BandHeight rows
     procedure RenderRows(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
-      const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSolid: TRenderSolidProc = nil);
+      const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc = nil);
 
     // The whole polygon
     procedure RenderPolygon(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; const RenderSpan: TRenderSpanProc;
-      Data: Pointer; const RenderSolid: TRenderSolidProc = nil);
+      Data: Pointer; const RenderSpans: TVPR3SpansProc = nil);
 
     procedure RenderPolyPolygon(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect;
-      const RenderSpan: TRenderSpanProc; Data: Pointer = nil; const RenderSolid: TRenderSolidProc = nil);
+      const RenderSpan: TRenderSpanProc; Data: Pointer = nil; const RenderSpans: TVPR3SpansProc = nil);
   end;
 
 //------------------------------------------------------------------------------
@@ -257,6 +275,11 @@ const
   MinGapBlocks = 4;
   // Rounding error allowed in a gap
   MaxSumError = 1E-3;
+  // Result of SolidWinding
+  NotSolid = Low(Integer);
+  // Render the spans if there are more than this. The values should fit in the L1 cache.
+  MaxValues = 4096;
+  MaxSpans = 512;
   // Pixels below this are cut off at the ends of a span. Alpha would be 0 anyway.
   MinCoverage = 1 / 1024;
 
@@ -301,8 +324,12 @@ var
   // One bit per pixel of a block, set if visible
   FindVisible: function(Values: PSingleArray): Integer;
 
-  // First byte <> 0, or Count
-  FindBlock: function(Map: PByte; Index, Count: Integer): Integer;
+  // The marked blocks of a row, together with the gaps shorter than MinGapBlocks.
+  // Writes First and Last + 1 of each run to Runs. Returns the end of the list.
+  FindRuns: function(Map: PByte; Count: Integer; Runs: PInteger): PInteger;
+
+  // Nearest integer, or NotSolid if the difference is more than a rounding error
+  SolidWinding: function(Value: Single): Integer;
 
   // Copy a contour without the points that are not needed. Src = Dst is ok.
   // Count: Number of edges. Returns the last point written.
@@ -2213,68 +2240,244 @@ end;
 
 //------------------------------------------------------------------------------
 //
-//      FindBlock
+//      FindRuns
 //
 //------------------------------------------------------------------------------
-function FindBlock_Pas(Map: PByte; Index, Count: Integer): Integer;
+function FindRuns_Pas(Map: PByte; Count: Integer; Runs: PInteger): PInteger;
+var
+  Last, Next: Integer;
 begin
-  Result := Index;
-  while (Result < Count) and (Map[Result] = 0) do
-    Inc(Result);
+  Result := Runs;
+  Next := 0;
+  while (Next < Count) and (Map[Next] = 0) do
+    Inc(Next);
+
+  while (Next < Count) do
+  begin
+    Result[0] := Next;
+    repeat
+      Last := Next;
+      while (Last < Count) and (Map[Last] <> 0) do
+        Inc(Last);
+      Next := Last;
+      while (Next < Count) and (Map[Next] = 0) do
+        Inc(Next);
+    until (Next = Count) or (Next - Last >= MinGapBlocks);
+    Result[1] := Last;
+    Inc(Result, 2);
+  end;
 end;
 
 {$if defined(VPR3_SSE2)}
-// Reads up to 15 bytes past the end of the map
-function FindBlock_SSE2(Map: PByte; Index, Count: Integer): Integer;
+// 32 blocks at a time, the first bit is the first block. Reads up to 32 bytes past the end
+// of the map.
+//
+//   Map                                 1 0 1 1 0 0 0 0 0 1
+//   Z = empty, or past the end          0 1 0 0 1 1 1 1 1 0
+//   G = Z and the next three too        0 0 0 0 1 1 0 0 0 0
+//   D = G or one of the three before    0 0 0 0 1 1 1 1 1 0     Only the long gaps are left
+//   D xor (D shl 1)                     0 0 0 0 1 0 0 0 0 1     End of a run, start of a run
+//
+// It always starts inside a run, so nothing is needed from the blocks before. The last three
+// bits don't have enough neighbours, so the next step is 29.
+function FindRuns_SSE2(Map: PByte; Count: Integer; Runs: PInteger): PInteger;
 asm
+{$if MinGapBlocks <> 4}{$message error 'FindRuns_SSE2 needs MinGapBlocks = 4'}{$ifend}
 {$if defined(TARGET_x64)}
   // RCX <- Map
-  // EDX <- Index
-  // R8D <- Count
-        MOVSXD    RAX, EDX
-        PXOR      XMM1, XMM1
-@Loop:
-        CMP       EAX, R8D
-        JGE       @None
-        MOVDQU    XMM0, [RCX + RAX]
-        PCMPEQB   XMM0, XMM1
-        PMOVMSKB  EDX, XMM0
-        ADD       EAX, 16
-        XOR       EDX, $FFFF
-        JZ        @Loop
-        BSF       EDX, EDX
-        LEA       EAX, [EAX + EDX - 16]
-        CMP       EAX, R8D
-        CMOVG     EAX, R8D
-        RET
-@None:
-        MOV       EAX, R8D
+  // EDX <- Count
+  // R8 <- Runs
+        MOV       R9, RCX
+        XOR       R10D, R10D                    // Index
+        PXOR      XMM2, XMM2
+@Skip:
+        CMP       R10D, EDX
+        JGE       @Done
+        MOVDQU    XMM0, [R9 + R10]
+        PCMPEQB   XMM0, XMM2
+        PMOVMSKB  EAX, XMM0
+        ADD       R10D, 16
+        XOR       EAX, $FFFF
+        JZ        @Skip
+        BSF       EAX, EAX
+        LEA       R10D, [R10 + RAX - 16]
+        CMP       R10D, EDX
+        JGE       @Done
+        MOV       [R8], R10D                     // Start of a run
+        ADD       R8, 4
+@Window:
+        // 32 blocks. Inside a run, so the blocks before don't matter.
+        MOVDQU    XMM0, [R9 + R10]
+        MOVDQU    XMM1, [R9 + R10 + 16]
+        PCMPEQB   XMM0, XMM2
+        PCMPEQB   XMM1, XMM2
+        PMOVMSKB  EAX, XMM0
+        PMOVMSKB  ECX, XMM1
+        SHL       ECX, 16
+        OR        EAX, ECX
+        MOV       ECX, EDX
+        SUB       ECX, R10D
+        CMP       ECX, 31
+        JG        @Inside
+        MOV       R11D, -1                      // Empty after the last block
+        SHL       R11D, CL
+        OR        EAX, R11D
+@Inside:
+        MOV       ECX, EAX                      // Z
+        SHR       ECX, 1
+        AND       EAX, ECX
+        MOV       ECX, EAX
+        SHR       ECX, 2
+        AND       EAX, ECX                      // G, known for 0..28
+        LEA       ECX, [RAX + RAX]
+        OR        EAX, ECX
+        LEA       ECX, [RAX * 4]
+        OR        EAX, ECX                      // D
+        MOV       R11D, EAX
+        LEA       ECX, [RAX + RAX]
+        XOR       EAX, ECX
+        AND       EAX, $1FFFFFFF
+        JZ        @Next
+@Bits:
+        BSF       ECX, EAX
+        ADD       ECX, R10D
+        MOV       [R8], ECX
+        ADD       R8, 4
+        LEA       ECX, [RAX - 1]
+        AND       EAX, ECX
+        JNZ       @Bits
+@Next:
+        ADD       R10D, 29
+        TEST      R11D, $10000000              // Inside a gap?
+        JZ        @Window
+        JMP       @Skip
+@Done:
+        MOV       RAX, R8
 {$else}
   // EAX <- Map
-  // EDX <- Index
-  // ECX <- Count
+  // EDX <- Count
+  // ECX <- Runs
         PUSH      EBX
-        PXOR      XMM1, XMM1
-@Loop:
-        CMP       EDX, ECX
-        JGE       @None
-        MOVDQU    XMM0, [EAX + EDX]
-        PCMPEQB   XMM0, XMM1
-        PMOVMSKB  EBX, XMM0
-        ADD       EDX, 16
-        XOR       EBX, $FFFF
-        JZ        @Loop
-        BSF       EBX, EBX
-        LEA       EDX, [EDX + EBX - 16]
-        CMP       EDX, ECX
-        CMOVG     EDX, ECX
-        MOV       EAX, EDX
-        POP       EBX
-        RET
-@None:
-        MOV       EAX, ECX
+        PUSH      ESI
+        PUSH      EDI
+        PUSH      EBP
+        MOV       ESI, EAX
+        MOV       EDI, ECX
+        XOR       EBP, EBP                    // Index
+        PXOR      XMM2, XMM2
+@Skip:
+        CMP       EBP, EDX
+        JGE       @Done
+        MOVDQU    XMM0, [ESI + EBP]
+        PCMPEQB   XMM0, XMM2
+        PMOVMSKB  EAX, XMM0
+        ADD       EBP, 16
+        XOR       EAX, $FFFF
+        JZ        @Skip
+        BSF       EAX, EAX
+        LEA       EBP, [EBP + EAX - 16]
+        CMP       EBP, EDX
+        JGE       @Done
+        MOV       [EDI], EBP                     // Start of a run
+        ADD       EDI, 4
+@Window:
+        // 32 blocks. Inside a run, so the blocks before don't matter.
+        MOVDQU    XMM0, [ESI + EBP]
+        MOVDQU    XMM1, [ESI + EBP + 16]
+        PCMPEQB   XMM0, XMM2
+        PCMPEQB   XMM1, XMM2
+        PMOVMSKB  EAX, XMM0
+        PMOVMSKB  ECX, XMM1
+        SHL       ECX, 16
+        OR        EAX, ECX
+        MOV       ECX, EDX
+        SUB       ECX, EBP
+        CMP       ECX, 31
+        JG        @Inside
+        MOV       EBX, -1                      // Empty after the last block
+        SHL       EBX, CL
+        OR        EAX, EBX
+@Inside:
+        MOV       ECX, EAX                      // Z
+        SHR       ECX, 1
+        AND       EAX, ECX
+        MOV       ECX, EAX
+        SHR       ECX, 2
+        AND       EAX, ECX                      // G, known for 0..28
+        LEA       ECX, [EAX + EAX]
+        OR        EAX, ECX
+        LEA       ECX, [EAX * 4]
+        OR        EAX, ECX                      // D
+        MOV       EBX, EAX
+        LEA       ECX, [EAX + EAX]
+        XOR       EAX, ECX
+        AND       EAX, $1FFFFFFF
+        JZ        @Next
+@Bits:
+        BSF       ECX, EAX
+        ADD       ECX, EBP
+        MOV       [EDI], ECX
+        ADD       EDI, 4
+        LEA       ECX, [EAX - 1]
+        AND       EAX, ECX
+        JNZ       @Bits
+@Next:
+        ADD       EBP, 29
+        TEST      EBX, $10000000              // Inside a gap?
+        JZ        @Window
+        JMP       @Skip
+@Done:
+        MOV       EAX, EDI
+        POP       EBP
+        POP       EDI
+        POP       ESI
         POP       EBX
 {$ifend}
+end;
+{$ifend}
+
+
+//------------------------------------------------------------------------------
+//
+//      SolidWinding
+//
+//------------------------------------------------------------------------------
+function SolidWinding_Pas(Value: Single): Integer;
+begin
+  Result := RoundNearest(Value);
+  if (not (Abs(Value - Result) < MaxSumError)) then // NaN isn't solid
+    Result := NotSolid;
+end;
+
+{$if defined(VPR3_SSE2)}
+function SolidWinding_SSE2(Value: Single): Integer;
+asm
+{$if defined(TARGET_x64)}
+  // XMM0 <- Value
+{$else}
+        MOVSS     XMM0, Value
+{$ifend}
+        // Truncate(Value + 0.5) or Truncate(Value - 0.5)
+        MOV       EAX, $80000000
+        MOVD      XMM1, EAX
+        MOV       EDX, $3F000000                // 0.5
+        MOVD      XMM2, EDX
+        ANDPS     XMM1, XMM0                    // Sign
+        ORPS      XMM1, XMM2
+        ADDSS     XMM1, XMM0
+        CVTTSS2SI EAX, XMM1
+
+        CVTSI2SS  XMM1, EAX
+        SUBSS     XMM0, XMM1
+        MOV       EDX, $7FFFFFFF
+        MOVD      XMM1, EDX
+        ANDPS     XMM0, XMM1                    // Abs(Value - Result)
+        MOV       EDX, $3A83126F                // MaxSumError
+        MOVD      XMM1, EDX
+        UCOMISS   XMM1, XMM0
+        JA        @Done                         // Not if NaN
+        MOV       EAX, NotSolid
+@Done:
 end;
 {$ifend}
 
@@ -2710,18 +2913,23 @@ begin
     GrowBuffer(FValuesMemory, FValuesSize, Size);
     FValues := AlignBuffer(FValuesMemory);
   end;
-  // FindBlock reads up to 15 bytes past the end
-  Size := FBuffer.MapStride * (RowCount + ExtraRows) + 16;
+  // FindRuns reads up to 32 bytes past the end
+  Size := FBuffer.MapStride * (RowCount + ExtraRows) + 32;
   if (Size > FMapSize) then
   begin
     GrowBuffer(FMapMemory, FMapSize, Size);
     FMap := AlignBuffer(FMapMemory);
   end;
-  if (FBuffer.Stride > FRowSize) then
+  // Two values per run, at most one run per five blocks
+  Size := FBuffer.Stride + MaxValues * SizeOf(Single) + (Blocks + 2) * SizeOf(Integer) +
+    (MaxSpans + Blocks) * SizeOf(TVPR3Span);
+  if (Size > FRowSize) then
   begin
-    GrowBuffer(FRowMemory, FRowSize, FBuffer.Stride);
+    GrowBuffer(FRowMemory, FRowSize, Size);
     FRow := AlignBuffer(FRowMemory);
   end;
+  FRuns := PInteger(PByte(FRow) + FBuffer.Stride + MaxValues * SizeOf(Single));
+  FSpans := PVPR3Span(PByte(FRuns) + ((Blocks + 2) and (not 1)) * SizeOf(Integer));
 end;
 
 procedure TVPR3Rasterizer.SetupBand(const Polygon: TVPR3Polygon; Row, RowCount: Integer);
@@ -2777,50 +2985,40 @@ end;
 
 //------------------------------------------------------------------------------
 
-type
-  TSpanTarget = record
-    RenderSpan: TRenderSpanProc;
-    Data: Pointer;
-    Row: PSingleArray;
-    Left, Width: Integer;
-    AlignMask: Integer;
-  end;
-
-// Blocks FirstBlock..LastBlock-1, minus the invisible pixels at the ends
-procedure RenderBlocks(const Target: TSpanTarget; FirstBlock, LastBlock, Y: Integer);
+// Fillers and LCD. Only the visible pixels, other pixels matter for some fillers
+// (TClearPolygonFiller).
+procedure RenderVisible(const Span: TVPR3Span; const RenderSpan: TRenderSpanProc; Data: Pointer);
 var
-  FirstMask, LastMask, First, Last: Integer;
-  Span: TValueSpan;
+  FirstMask, LastMask, First, Last: Integer; // First and Last: Pixels, start of the block
+  Values: PSingleArray;
+  Visible: TValueSpan;
 begin
-  FirstMask := FindVisible(@Target.Row[FirstBlock * BlockSize]);
+  Values := PSingleArray(Span.Values);
+  First := 0;
+  Last := (Span.Count - 1) and (not (BlockSize - 1));
+
+  FirstMask := FindVisible(@Values[First]);
   while (FirstMask = 0) do
   begin
-    Inc(FirstBlock);
-    if (FirstBlock >= LastBlock) then
+    Inc(First, BlockSize);
+    if (First > Last) then
       Exit;
-    FirstMask := FindVisible(@Target.Row[FirstBlock * BlockSize]);
+    FirstMask := FindVisible(@Values[First]);
   end;
-
-  LastMask := FirstMask;
-  Dec(LastBlock);
-  while (LastBlock > FirstBlock) do
+  LastMask := FindVisible(@Values[Last]);
+  while (LastMask = 0) do
   begin
-    LastMask := FindVisible(@Target.Row[LastBlock * BlockSize]);
-    if (LastMask <> 0) then
-      break;
-    LastMask := FirstMask;
-    Dec(LastBlock);
+    Dec(Last, BlockSize);
+    LastMask := FindVisible(@Values[Last]);
   end;
 
-  First := FirstBlock * BlockSize + (FirstBit[FirstMask] and (not Target.AlignMask));
-  Last := LastBlock * BlockSize + (LastBit[LastMask] or Target.AlignMask);
-  if (Last >= Target.Width) then
-    Last := Target.Width - 1;
+  Inc(First, FirstBit[FirstMask]);
+  Last := Min(Last + LastBit[LastMask], Span.Count - 1);
 
-  Span.LowX := Target.Left + First;
-  Span.HighX := Target.Left + Last;
-  Span.Values := @Target.Row[First];
-  Target.RenderSpan(Target.Data, Span, Y);
+  Visible.LowX := Span.X + First;
+  Visible.HighX := Span.X + Last;
+  Visible.Values := @Values[First];
+  RenderSpan(Data, Visible, Span.Y);
 end;
 
 // The sum of a row should end at zero. With hundreds of overlapping contours the rounding
@@ -2839,17 +3037,16 @@ begin
 end;
 
 procedure TVPR3Rasterizer.RenderBand(const Polygon: TVPR3Polygon; RowCount: Integer;
-  const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSolid: TRenderSolidProc);
+  const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
 var
-  Target: TSpanTarget;
   Src: PSingleArray;
   Map: PByte;
-  BlockCount: Integer;
-  SpanStart, First, Last, Next: Integer; // Blocks
-  Y, LastY: Integer;
-  Winding: Integer;
+  Run, LastRun: PInteger;
+  Dst, FirstDst: PSingle;
+  Span: PVPR3Span;
+  BlockCount, Count, Start: Integer;    // Blocks
+  i, Y, LastY, Winding: Integer;
   Sum: Single;
-  Solid: Boolean;
 begin
   (*
   ** One row of a ring, 16 blocks wide:
@@ -2858,90 +3055,108 @@ begin
   **    Block     0   1   2   3   4   5   6   7   8   9   10  11  12  13  14  15
   **    Map       1   0   0   0   0   1   0   0   0   0   1   0   0   0   0   1
   **    Coverage  0-1 1   1   1   1   1-0 0   0   0   0   0-1 1   1   1   1   1-0
-  **              |   |               |   |               |   |               |
-  **              |   RenderSolid     |   Skipped         |   RenderSolid     |
-  **              RenderBlocks        RenderBlocks        RenderBlocks        RenderBlocks
+  **    Runs      0-1                 5-6                 10-11               15-16
+  **    Spans     |   Solid           |   Skipped         |   Solid           |
   **
   ** Only the four marked blocks are summed. Gaps shorter than MinGapBlocks are treated
   ** as if they were marked too.
   *)
-
-  Target.RenderSpan := RenderSpan;
-  Target.Data := Data;
-  Target.Row := FRow;
-  Target.Left := Polygon.Left;
-  Target.Width := Polygon.Width;
-  // SIMD likes multiples of four pixels. The extra pixels are invisible, but not for all
-  // fillers (TClearPolygonFiller).
-  if (Assigned(RenderSolid)) then
-    Target.AlignMask := 3
-  else
-    Target.AlignMask := 0;
 
   BlockCount := FBuffer.Stride div (BlockSize * SizeOf(Single));
   Src := PSingleArray(FValues);
   Map := FMap;
   Y := Polygon.Top + FBuffer.IntFirstRow;
   LastY := Y + RowCount - 1;
+  Dst := PSingle(FRow);
+  Span := FSpans;
 
   while (Y <= LastY) do
   begin
-    First := FindBlock(Map, 0, BlockCount);
-    if (First < BlockCount) then
+    Run := FRuns;
+    LastRun := FindRuns(Map, BlockCount, Run);
+    if (Run <> LastRun) then
     begin
-      SpanStart := First;
       Sum := 0;
+      Start := Run[0];
+      FirstDst := Dst;
       while True do
       begin
-        // Marked blocks and short gaps
-        Next := First;
-        repeat
-          Last := Next + 1;
-          while (Map[Last] <> 0) do
-            Inc(Last);
-          Next := FindBlock(Map, Last, BlockCount);
-        until (Next = BlockCount) or (Next - Last >= MinGapBlocks);
-
-        SumBlocks(@Src[First * BlockSize], @FRow[First * BlockSize], @Map[First], Last - First, Sum);
-
-        if (Next = BlockCount) then
+        Count := Run[1] - Run[0];
+        SumBlocks(@Src[Run[0] * BlockSize], PSingleArray(Dst), @Map[Run[0]], Count, Sum);
+        Inc(Dst, Count * BlockSize);
+        Sum := Dst[-1];
+        Inc(Run, 2);
+        if (Run = LastRun) then
           break;
 
         // Gap, remove the rounding error
-        Sum := FRow[Last * BlockSize - 1];
-        Winding := RoundNearest(Sum);
-        Solid := (Abs(Sum - Winding) < MaxSumError);
-        if (Solid) then
+        Count := Run[0] - Run[-1];
+        Winding := SolidWinding(Sum);
+        if (Winding <> NotSolid) then
           Sum := Winding;
 
-        if (Solid) and ((Winding = 0) or (Assigned(RenderSolid))) then
+        if (Winding <> 0) and ((Winding = NotSolid) or (not Assigned(RenderSpans))) then
         begin
-          RenderBlocks(Target, SpanStart, Last, Y);
-          if (Winding <> 0) then
-            RenderSolid(Data, Polygon.Left + Last * BlockSize, Polygon.Left + Next * BlockSize - 1, Y, Winding);
-          SpanStart := Next;
-        end else
-          FillLongWord(FRow[Last * BlockSize], (Next - Last) * BlockSize, PCardinal(@Sum)^);
+          FillLongWord(Dst^, Count * BlockSize, PCardinal(@Sum)^);
+          Inc(Dst, Count * BlockSize);
+          continue;
+        end;
 
-        First := Next;
+        Span.X := Polygon.Left + Start * BlockSize;
+        Span.Y := Y;
+        Span.Count := (Run[-1] - Start) * BlockSize;
+        Span.Values := FirstDst;
+        Inc(Span);
+        if (Winding <> 0) then
+        begin
+          Span.X := Polygon.Left + Run[-1] * BlockSize;
+          Span.Y := Y;
+          Span.Count := -Count * BlockSize;
+          Span.Values := Dst;
+          Inc(Span);
+          Dst^ := Sum;
+          Inc(Dst, BlockSize);
+        end;
+        Start := Run[0];
+        FirstDst := Dst;
       end;
 
-      if (Abs(FRow[Last * BlockSize - 1]) >= MinCoverage) then
-        ClearRowEnd(FRow, SpanStart * BlockSize, Last * BlockSize - 1);
+      if (Abs(Sum) >= MinCoverage) then
+        ClearRowEnd(PSingleArray(FirstDst), 0, (PByte(Dst) - PByte(FirstDst)) div SizeOf(Single) - 1);
 
-      RenderBlocks(Target, SpanStart, Last, Y);
+      Span.X := Polygon.Left + Start * BlockSize;
+      Span.Y := Y;
+      Span.Count := Min(Run[-1] * BlockSize, Polygon.Width) - Start * BlockSize;
+      Span.Values := FirstDst;
+      if (Span.Count > 0) then
+        Inc(Span);
     end;
 
     Inc(Y);
     Inc(PByte(Src), FBuffer.Stride);
     Inc(Map, FBuffer.MapStride);
+
+    if (Y > LastY) or (PByte(Dst) - PByte(FRow) > MaxValues * SizeOf(Single)) or
+      (PByte(Span) - PByte(FSpans) > MaxSpans * SizeOf(TVPR3Span)) then
+    begin
+      Count := (PByte(Span) - PByte(FSpans)) div SizeOf(TVPR3Span);
+      if (not Assigned(RenderSpans)) then
+      begin
+        for i := 0 to Count - 1 do
+          RenderVisible(FSpans[i], RenderSpan, Data);
+      end else
+      if (Count > 0) then
+        RenderSpans(Data, FSpans, Count, FRow, (PByte(Dst) - PByte(FRow)) div SizeOf(Single));
+      Dst := PSingle(FRow);
+      Span := FSpans;
+    end;
   end;
 end;
 
 //------------------------------------------------------------------------------
 
 procedure TVPR3Rasterizer.RenderRows(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
-  const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSolid: TRenderSolidProc);
+  const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
 var
   RowCount: Integer;
   Completed: Boolean;
@@ -2964,7 +3179,7 @@ begin
     SetupBand(Polygon, FirstY - Polygon.Top, RowCount);
 
     AddContours(List, Polygon, FirstY - Polygon.Top, LastY + 1 - Polygon.Top);
-    RenderBand(Polygon, RowCount, RenderSpan, Data, RenderSolid);
+    RenderBand(Polygon, RowCount, RenderSpan, Data, RenderSpans);
 
     Completed := True;
   finally
@@ -2977,7 +3192,7 @@ end;
 //------------------------------------------------------------------------------
 
 procedure TVPR3Rasterizer.RenderPolygon(List: TVPR3PolygonList; const Polygon: TVPR3Polygon;
-  const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSolid: TRenderSolidProc);
+  const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
 var
   Y, Bottom: Integer;
 begin
@@ -2985,7 +3200,7 @@ begin
   Bottom := Polygon.Top + Polygon.Height;
   while (Y < Bottom) do
   begin
-    RenderRows(List, Polygon, Y, Y + VPR3BandHeight - 1, RenderSpan, Data, RenderSolid);
+    RenderRows(List, Polygon, Y, Y + VPR3BandHeight - 1, RenderSpan, Data, RenderSpans);
     Inc(Y, VPR3BandHeight);
   end;
 end;
@@ -2993,7 +3208,7 @@ end;
 //------------------------------------------------------------------------------
 
 procedure TVPR3Rasterizer.RenderPolyPolygon(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect;
-  const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSolid: TRenderSolidProc);
+  const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
 var
   Polygon: TVPR3Polygon;
 begin
@@ -3001,7 +3216,7 @@ begin
     FList := TVPR3PolygonList.Create;
   FList.Clear;
   if (FList.Add(Points, ClipRect, Polygon)) then
-    RenderPolygon(FList, Polygon, RenderSpan, Data, RenderSolid);
+    RenderPolygon(FList, Polygon, RenderSpan, Data, RenderSpans);
 end;
 
 
@@ -3021,7 +3236,8 @@ begin
   Registry.RegisterBinding(@@CalcRanges, 'CalcRanges');
   Registry.RegisterBinding(@@SumBlocks, 'SumBlocks');
   Registry.RegisterBinding(@@FindVisible, 'FindVisible');
-  Registry.RegisterBinding(@@FindBlock, 'FindBlock');
+  Registry.RegisterBinding(@@FindRuns, 'FindRuns');
+  Registry.RegisterBinding(@@SolidWinding, 'SolidWinding');
   Registry.RegisterBinding(@@CopyNeeded, 'CopyNeeded');
 
   Registry[@@CopyContour].Add(  @CopyContour_Pas,       [isPascal]).Name := 'CopyContour_Pas';
@@ -3029,7 +3245,8 @@ begin
   Registry[@@CalcRanges].Add(   @CalcRanges_Pas,        [isPascal]).Name := 'CalcRanges_Pas';
   Registry[@@SumBlocks].Add(    @SumBlocks_Pas,         [isPascal]).Name := 'SumBlocks_Pas';
   Registry[@@FindVisible].Add(  @FindVisible_Pas,       [isPascal]).Name := 'FindVisible_Pas';
-  Registry[@@FindBlock].Add(    @FindBlock_Pas,         [isPascal]).Name := 'FindBlock_Pas';
+  Registry[@@FindRuns].Add(     @FindRuns_Pas,          [isPascal]).Name := 'FindRuns_Pas';
+  Registry[@@SolidWinding].Add( @SolidWinding_Pas,      [isPascal]).Name := 'SolidWinding_Pas';
   Registry[@@CopyNeeded].Add(   @CopyNeeded_Pas,        [isPascal]).Name := 'CopyNeeded_Pas';
 
 {$if defined(VPR3_SSE2)}
@@ -3038,7 +3255,8 @@ begin
   Registry[@@CalcRanges].Add(   @CalcRanges_SSE2,       [isSSE2]).Name := 'CalcRanges_SSE2';
   Registry[@@SumBlocks].Add(    @SumBlocks_SSE2,        [isSSE2]).Name := 'SumBlocks_SSE2';
   Registry[@@FindVisible].Add(  @FindVisible_SSE2,      [isSSE2]).Name := 'FindVisible_SSE2';
-  Registry[@@FindBlock].Add(    @FindBlock_SSE2,        [isSSE2]).Name := 'FindBlock_SSE2';
+  Registry[@@FindRuns].Add(     @FindRuns_SSE2,         [isSSE2]).Name := 'FindRuns_SSE2';
+  Registry[@@SolidWinding].Add( @SolidWinding_SSE2,     [isSSE2]).Name := 'SolidWinding_SSE2';
   Registry[@@CopyNeeded].Add(   @CopyNeeded_SSE2,       [isSSE2]).Name := 'CopyNeeded_SSE2';
 {$ifend}
 

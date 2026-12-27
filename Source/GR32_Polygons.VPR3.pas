@@ -65,8 +65,8 @@ type
   private
     FRasterizer: TVPR3Rasterizer;
     FPolygons: TVPR3PolygonList;
-    procedure RenderSolid(X1, X2, DstY: Integer; Winding: Integer);
-    function GetRenderSolid: TRenderSolidEvent;
+    procedure RenderSpans(Span: PVPR3Span; SpanCount: Integer; Values: PSingleArray; ValueCount: Integer);
+    function CanRenderSpans: Boolean;
   protected
     // False = nothing to render
     function AddPolygon(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect;
@@ -153,7 +153,7 @@ type
     Filler: TCustomPolygonFiller;
     CombineMode: TCombineMode;
     RenderSpan: TRenderSpanProc;
-    RenderSolid: TRenderSolidProc;      // nil if not supported
+    RenderSpans: TVPR3SpansProc;        // nil if not supported
     // LCD only
     FillMode: TPolyFillMode;
     ClipLeft, ClipRight: Integer;
@@ -357,27 +357,42 @@ end;
 
 //------------------------------------------------------------------------------
 
-procedure TPolygonRenderer32VPR3.RenderSolid(X1, X2, DstY: Integer; Winding: Integer);
+// The spans of a band. AlphaValues[i] belongs to Values[i].
+procedure BlendSpans(Bitmap: TCustomBitmap32; Span: PVPR3Span; SpanCount: Integer; Values: PSingleArray;
+  AlphaValues: PColor32Array);
 var
-  Coverage: Single;
-  AlphaValue: TColor32;
+  i: Integer;
+  Src, Dst: PColor32;
 begin
-  // Same coverage = same color
-  Coverage := Winding;
-  FillProc(@Coverage, @AlphaValue, 1, Color);
-  BlendMems(AlphaValue, @Bitmap.ScanLine[DstY][X1], X2 - X1 + 1);
+  for i := 0 to SpanCount - 1 do
+  begin
+    Dst := @Bitmap.Bits[Span.Y * Bitmap.Width + Span.X];
+    Src := PColor32(PByte(AlphaValues) + (PByte(Span.Values) - PByte(Values)));
+    if (Span.Count < 0) then
+      BlendMems(Src^, Dst, -Span.Count)
+    else
+      BlendLine(Src, Dst, Span.Count);
+    Inc(Span);
+  end;
 end;
 
-function TPolygonRenderer32VPR3.GetRenderSolid: TRenderSolidEvent;
+procedure TPolygonRenderer32VPR3.RenderSpans(Span: PVPR3Span; SpanCount: Integer; Values: PSingleArray;
+  ValueCount: Integer);
+var
+  AlphaValues: PColor32Array;
+begin
+  AlphaValues := GetAlphaBuffer(ValueCount * SizeOf(TColor32));
+  FillProc(Values, AlphaValues, ValueCount, Color);
+  BlendSpans(Bitmap, Span, SpanCount, Values, AlphaValues);
+end;
+
+function TPolygonRenderer32VPR3.CanRenderSpans: Boolean;
 var
   RenderSpanEvent: TRenderSpanEvent;
 begin
   // Don't bypass RenderSpan if a descendant has overridden it
   RenderSpanEvent := GetRenderSpan();
-  if (TMethod(RenderSpanEvent).Code = @TPolygonRenderer32VPR.RenderSpan) and (Bitmap.CombineMode = cmBlend) then
-    Result := RenderSolid
-  else
-    Result := nil;
+  Result := (TMethod(RenderSpanEvent).Code = @TPolygonRenderer32VPR.RenderSpan) and (Bitmap.CombineMode = cmBlend);
 end;
 
 //------------------------------------------------------------------------------
@@ -386,7 +401,7 @@ procedure TPolygonRenderer32VPR3.PolyPolygonFS(const Points: TArrayOfArrayOfFloa
 var
   Polygon: TVPR3Polygon;
   RenderSpanEvent: TRenderSpanEvent;
-  RenderSolidEvent: TRenderSolidEvent;
+  RenderSpansProc: TVPR3SpansProc;
 begin
   FPolygons.Clear;
   if (not AddPolygon(Points, ClipRect, Polygon)) then
@@ -396,7 +411,10 @@ begin
   begin
     UpdateFillProc;
     RenderSpanEvent := GetRenderSpan();
-    RenderSolidEvent := GetRenderSolid();
+    if (CanRenderSpans) then
+      RenderSpansProc := @TPolygonRenderer32VPR3.RenderSpans
+    else
+      RenderSpansProc := nil;
 
     if (Filler <> nil) then
       Filler.BeginRendering;
@@ -405,7 +423,7 @@ begin
       // Method = procedure with Self as the first parameter
       FRasterizer.RenderPolygon(FPolygons, Polygon,
         TRenderSpanProc(TMethod(RenderSpanEvent).Code), TMethod(RenderSpanEvent).Data,
-        TRenderSolidProc(TMethod(RenderSolidEvent).Code));
+        RenderSpansProc);
 
     finally
       if (Filler <> nil) then
@@ -495,8 +513,9 @@ end;
 
 //------------------------------------------------------------------------------
 
-// RenderSpan, FillSpan and RenderSolid of TPolygonRenderer32VPR, but with the recorded
-// values. Data = TVPR3Worker.
+// RenderSpan and FillSpan of TPolygonRenderer32VPR and RenderSpans of
+// TPolygonRenderer32VPR3, but with the recorded values.
+// Data = TVPR3Worker.
 procedure WorkerRenderSpan(Data: Pointer; const Span: TValueSpan; DstY: Integer);
 var
   Worker: TVPR3Worker absolute Data;
@@ -521,15 +540,15 @@ begin
     BlendLine(PColor32(AlphaValues), Dst, Count);
 end;
 
-procedure WorkerRenderSolid(Data: Pointer; X1, X2, DstY: Integer; Winding: Integer);
+procedure WorkerRenderSpans(Data: Pointer; Span: PVPR3Span; SpanCount: Integer; Values: PSingleArray;
+  ValueCount: Integer);
 var
   Worker: TVPR3Worker absolute Data;
-  Coverage: Single;
-  AlphaValue: TColor32;
+  AlphaValues: PColor32Array;
 begin
-  Coverage := Winding;
-  Worker.FCommand.FillProc(@Coverage, @AlphaValue, 1, Worker.FCommand.Color);
-  BlendMems(AlphaValue, @Worker.FBitmap.ScanLine[DstY][X1], X2 - X1 + 1);
+  AlphaValues := Worker.GetAlphaBuffer(ValueCount);
+  Worker.FCommand.FillProc(Values, AlphaValues, ValueCount, Worker.FCommand.Color);
+  BlendSpans(Worker.FBitmap, Span, SpanCount, Values, AlphaValues);
 end;
 
 procedure DoRenderSpanLCD(Worker: TVPR3Worker; const Span: TValueSpan; DstY: Integer; Soft: Boolean);
@@ -593,9 +612,9 @@ function TPolygonRenderer32VPR3MT.AddPolygon(var Command: TVPR3Command; const Po
 begin
   Command.RenderSpan := WorkerRenderSpan;
   if (Command.Filler = nil) and (Command.CombineMode = cmBlend) then
-    Command.RenderSolid := WorkerRenderSolid
+    Command.RenderSpans := WorkerRenderSpans
   else
-    Command.RenderSolid := nil;
+    Command.RenderSpans := nil;
 
   Result := FPolygons.Add(Points, ClipRect, Command.Polygon);
 end;
@@ -654,7 +673,7 @@ begin
 
   // Guess: Half of the bounding box is covered
   Area := 0.5 * Command.Polygon.Width * Command.Polygon.Height;
-  if (not Assigned(Command.RenderSolid)) then
+  if (not Assigned(Command.RenderSpans)) then
     Area := Area * CostlyPixelWeight;
   FWork := FWork + PointWeight * Command.Polygon.PointCount + RowWeight * Command.Polygon.Height + Area;
 
@@ -843,7 +862,7 @@ begin
       Command := @FActiveCommands[FBandItems[i]];
       Worker.FCommand := Command;
       Worker.FRasterizer.RenderRows(FActivePolygons, Command.Polygon, Y, Y + FBandSize - 1,
-        Command.RenderSpan, Worker, Command.RenderSolid);
+        Command.RenderSpan, Worker, Command.RenderSpans);
     end;
     Band := AtomicAdd(FNextBand, 1) - 1;
   end;
@@ -861,7 +880,7 @@ begin
   begin
     Command := @FCommands[i];
     Worker.FCommand := Command;
-    Worker.FRasterizer.RenderPolygon(FPolygons, Command.Polygon, Command.RenderSpan, Worker, Command.RenderSolid);
+    Worker.FRasterizer.RenderPolygon(FPolygons, Command.Polygon, Command.RenderSpan, Worker, Command.RenderSpans);
   end;
 end;
 
@@ -988,7 +1007,7 @@ var
 begin
   Command.Filler := nil;
   Command.RenderSpan := WorkerRenderSpanLCD;
-  Command.RenderSolid := nil;
+  Command.RenderSpans := nil;
   R := GetClipRectLCD(ClipRect, Bitmap.Width, Command.ClipLeft, Command.ClipRight);
   Result := Polygons.Add(Points, R, Command.Polygon, 3);
 end;

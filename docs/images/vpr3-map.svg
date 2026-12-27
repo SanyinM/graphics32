@@ -124,7 +124,7 @@
 <rect x="233" y="444" width="16" height="16" fill="#b6d0fb" stroke="#d0d7de" stroke-width="1"/>
 <text x="257" y="457" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="start">Short gap: summed, &lt; 1 %</text>
 <rect x="433" y="444" width="16" height="16" fill="#8fd3a1" stroke="#d0d7de" stroke-width="1"/>
-<text x="457" y="457" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="start">RenderSolid, 51 %</text>
+<text x="457" y="457" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="start">Solid span, 51 %</text>
 <rect x="633" y="444" width="16" height="16" fill="#f3f5f7" stroke="#d0d7de" stroke-width="1"/>
 <text x="657" y="457" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2328" text-anchor="start">Skipped, 38 %</text>
 <text x="33" y="484" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5" fill="#656d76" text-anchor="start">Dashed lines: bands of 32 rows, from the top of the shape.</text>
