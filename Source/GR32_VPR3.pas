@@ -292,8 +292,8 @@ const
   RangeShift = 4;
   RangeSize = 1 shl RangeShift;
 
-  // Free the points above this
-  MaxMemorySize = 4 * 1024 * 1024;
+  // Free the points above this. Not too low, allocating them for each batch is slow.
+  MaxMemorySize = 16 * 1024 * 1024;
 
 type
   TBounds = record
