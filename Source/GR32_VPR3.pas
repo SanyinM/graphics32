@@ -193,7 +193,9 @@ type
   end;
   PVPR3Span = ^TVPR3Span;
 
-  // For solid colors: Many spans at once, much faster than one by one
+  // For solid colors: Many spans at once, much faster than one by one.
+  // Span and Values (also Span.Values) point to temporary memory of the rasterizer. They
+  // are only valid during the call, the next call overwrites them. Copy what you need.
   TVPR3SpansProc = procedure(Data: Pointer; Span: PVPR3Span; SpanCount: Integer; Values: PSingleArray;
     ValueCount: Integer);
 
