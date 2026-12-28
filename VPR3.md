@@ -97,7 +97,7 @@ Thread 1                  | band 0, chunk 1                   | band 0, chunks 2
 Thread 2                  | band 1, chunk 1 | band 1, chunk 2 | band 2, chunks 1 to 3
 ```
 
-The threads don't wait for each other either. Each band has its own position in the list of chunks. A free thread takes the band with the most work that nobody else renders, and draws everything that has been recorded for it so far. So a band that takes a long time, e.g. because most of the text is there, doesn't hold up the others. Only one thread at a time renders a band, so the drawing order is kept and the pixels are the same.
+The threads don't wait for each other either. Each band has its own position in the list of chunks. A free thread takes the band with the most work that nobody else renders, and draws everything that has been recorded for it so far. So a band that takes a long time, e.g. because most of the text is there, doesn't hold up the others. If there are more than 64 bands it only compares the next 64, because looking at all of them each time takes too long. Only one thread at a time renders a band, so the drawing order is kept and the pixels are the same.
 
 * The chunks are small if a thread has nothing to do, and larger if all of them are busy.
 * A chunk is used again when all of its bands have been rendered. All chunks together use about 16 MB, or `MaxMemory` if that is less. When there is no more memory the calling thread helps with the rendering until a chunk is free.
@@ -241,6 +241,8 @@ Rendering the bands independently of each other was added later, before that eac
 | Splines | -3 to 1 % | 2-3 % | 5-6 % |
 | Ellipses | 2-4 % | -5 to -1 % | -5 to 3 % |
 | Thin and thick lines | 2-6 % | -2 to 1 % | -4 to -2 % |
+
+This was measured before the threads only compared 64 bands. With that, small circles are about 6 % faster at 3840 x 2160 and ellipses about 3 % (one scene per test), the others and the smaller sizes are within 2 %. It makes a larger difference if there are many bands: 100 small circles on a bitmap with 500 x 20000 pixels are 11 times faster.
 
 **Memory**, peak in KB, 1920 x 1080 pixels, Win64:
 
