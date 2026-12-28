@@ -80,7 +80,6 @@ type
     procedure StartWorkers(Count: Integer; Worker: TWorkerProc);
     // There is more to do. Worker is called again in the threads where it has returned.
     procedure NotifyWorkers(Count: Integer);
-    function WorkersActive: Boolean;
     procedure FinishWorkers;
     procedure ReleaseWorkers;
     function GetEffectiveThreadCount: Integer;
@@ -258,7 +257,6 @@ type
     procedure CreateThreads(Count: Integer);
     procedure Start(Count: Integer; const Proc: TWorkerProc);
     procedure Notify(Count: Integer);
-    function Active: Boolean;
     procedure Finish;
     procedure Run(Count: Integer; const Proc: TWorkerProc);
   end;
@@ -300,25 +298,6 @@ begin
   while (VolatileRead(Value) <> 0) do
     TThread.Yield;
 end;
-
-(*
-// Old version: fixed number of spins
-procedure WaitWhileNonZero(var Value: Integer);
-var
-  Spins: Integer;
-begin
-  // VolatileRead ensures that we also see what the other threads have written
-  Spins := 0;
-  while (VolatileRead(Value) <> 0) do
-  begin
-    Inc(Spins);
-    if (Spins < 10000) then
-      YieldProcessor
-    else
-      TThread.Yield;
-  end;
-end;
-*)
 
 //------------------------------------------------------------------------------
 
@@ -503,12 +482,6 @@ begin
   AtomicIncrement(FGeneration);
   for i := 0 to Count - 2 do
     FThreads[i].Wake;
-end;
-
-// Is a thread working on the job? A thread that hasn't started yet doesn't count.
-function TVPRThreadPool.Active: Boolean;
-begin
-  Result := (VolatileRead(FState) <> JobOpen);
 end;
 
 // Do the part of the calling thread and wait for the others
@@ -700,15 +673,6 @@ procedure TCustomPolygonRenderer32MT.NotifyWorkers(Count: Integer);
 begin
 {$if defined(USE_THREAD_POOL)}
   GThreadPool.Notify(Count);
-{$ifend}
-end;
-
-function TCustomPolygonRenderer32MT.WorkersActive: Boolean;
-begin
-{$if defined(USE_THREAD_POOL)}
-  Result := GThreadPool.Active;
-{$else}
-  Result := False;
 {$ifend}
 end;
 
