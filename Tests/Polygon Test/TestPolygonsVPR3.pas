@@ -63,6 +63,7 @@ type
     procedure ClearFiller;
     procedure ReplacedRenderSpan;
     procedure WideBitmap;
+    procedure FloatingPointExceptions;
   end;
 
 implementation
@@ -813,6 +814,67 @@ begin
     Renderer.Free;
     Reference.Free;
   end;
+end;
+
+procedure TTestPolygonsVPR3.FloatingPointExceptions;
+const
+  Width = 2000;
+  Height = 40;
+  ExceptionBits = $0680; // Invalid operation, division by zero and overflow
+  RendererClasses: array[0..2] of TPolygonRenderer32Class = (TPolygonRenderer32VPR3, TPolygonRenderer32VPR3LCD,
+    TPolygonRenderer32VPR3LCD2);
+var
+  SaveMask: TFPUExceptionMask;
+  SaveMXCSR: Cardinal;
+  Renderer: TPolygonRenderer32;
+  Points: TArrayOfArrayOfFloatPoint;
+  i, j, k: Integer;
+begin
+  // The exceptions are enabled by default up to Delphi 11. Valid polygons must not raise any.
+  RandSeed := 15;
+  FActual.SetSize(Width, Height);
+  SaveMXCSR := GetMXCSR;
+  SaveMask := SetExceptionMask([exDenormalized, exUnderflow, exPrecision]);
+  try
+    SetMXCSR(GetMXCSR and (not ExceptionBits)); // SetExceptionMask only changes the FPU on x86
+
+    for i := 0 to High(RendererClasses) do
+    begin
+      Renderer := RendererClasses[i].Create(FActual);
+      try
+        for j := 0 to 299 do
+        begin
+          case j mod 3 of
+            // The spans of a narrow shape are stored in memory that the next one, with many solid
+            // spans per row, uses for its coverage. What is left of them must not be calculated.
+            0: Points := PolyPolygon(Rectangle(FloatRect(100.5, 0, 160 + Random * 20, Height)));
+            1:
+              begin
+                SetLength(Points, 30);
+                for k := 0 to High(Points) do
+                  Points[k] := Rectangle(FloatRect(k * 64 + Random * 8, 0, k * 64 + 50 + Random * 8, Height));
+              end;
+          else
+            Points := [RandomPoints(3 + Random(8), 3), RandomPoints(3 + Random(8))];
+          end;
+
+          Renderer.FillMode := TPolyFillMode(Random(2));
+          try
+            Renderer.PolyPolygonFS(Points);
+          except
+            on E: Exception do
+              Fail(Format('%s, polygon %d: %s', [Renderer.ClassName, j, E.Message]));
+          end;
+        end;
+      finally
+        Renderer.Free;
+      end;
+    end;
+  finally
+    SetExceptionMask(SaveMask);
+    SetMXCSR(SaveMXCSR);
+  end;
+  Check(True);
 end;
 
 //------------------------------------------------------------------------------
