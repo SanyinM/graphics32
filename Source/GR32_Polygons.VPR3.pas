@@ -177,6 +177,7 @@ type
     FBandRanges: array of TVPR3BandRange;
     FCount: Integer;
     FWork: Double;
+    FNumber: Integer;                   // See FSequences
     FFirstBand, FLastBand: Integer;
     // i = Band - FFirstBand
     FBandStart: array of Integer;       // FBandItems[FBandStart[i]..FBandStart[i+1]-1]
@@ -1014,10 +1015,15 @@ begin
   // Its position in FSequences can still be used by a chunk that isn't finished
   Sequence := FSequence + 1;
   if (Sequence > Length(FSequences)) then
-    while (VolatileRead(FSequences[Sequence and High(FSequences)].FBandsLeft) <> 0) do
+  begin
+    Chunk := FSequences[Sequence and High(FSequences)];
+    // Another number: It was finished long ago and is in use again
+    while (Chunk.FNumber = Sequence - Length(FSequences)) and (VolatileRead(Chunk.FBandsLeft) <> 0) do
       Help;
+  end;
 
   Chunk := FChunk;
+  Chunk.FNumber := Sequence;
   Chunk.BuildBands;
   for i := 0 to Chunk.FCount - 1 do
   begin

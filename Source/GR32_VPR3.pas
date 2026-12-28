@@ -2676,15 +2676,17 @@ begin
       MinX := Bounds.Rect.Left;
     if (Bounds.Rect.Top < MinY) then
       MinY := Bounds.Rect.Top;
-    if (Bounds.Rect.Right > MaxX) then
-      MaxX := Bounds.Rect.Right;
-    if (Bounds.Rect.Bottom > MaxY) then
-      MaxY := Bounds.Rect.Bottom;
 
     // Completely outside
     if (Bounds.Rect.Right <= ClipRect.Left) or (Bounds.Rect.Left >= ClipRect.Right) or
       (Bounds.Rect.Bottom <= ClipRect.Top) or (Bounds.Rect.Top >= ClipRect.Bottom) then
       continue;
+
+    // Not left and top, moving the origin would change the rounding
+    if (Bounds.Rect.Right > MaxX) then
+      MaxX := Bounds.Rect.Right;
+    if (Bounds.Rect.Bottom > MaxY) then
+      MaxY := Bounds.Rect.Bottom;
 
     // Partly outside
     Contour := @FContours[FContourCount + Polygon.ContourCount];
@@ -3042,8 +3044,12 @@ begin
           Span.Count := -Count * BlockSize;
           Span.Values := Dst;
           Inc(Span);
-          Dst^ := Sum;
-          Inc(Dst, BlockSize);
+          // Only the first one is used, but alpha is calculated for all of them
+          PIntegerArray(Dst)[0] := PInteger(@Sum)^;
+          PIntegerArray(Dst)[1] := PInteger(@Sum)^;
+          PIntegerArray(Dst)[2] := PInteger(@Sum)^;
+          PIntegerArray(Dst)[3] := PInteger(@Sum)^;
+          Inc(Dst, 4);
         end;
         Start := Run[0];
         FirstDst := Dst;
