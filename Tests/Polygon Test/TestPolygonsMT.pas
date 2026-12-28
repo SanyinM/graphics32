@@ -989,25 +989,45 @@ end;
 
 procedure TTestPolygonsMTRecording.ManyChunks;
 var
+  Reference: TPolygonRenderer32;
   Filler: TFailingFiller;
   Scene: TScene;
-  i: Integer;
+  i, j: Integer;
 begin
+  Reference := ReferenceClass.Create(FExpected);
   Filler := TFailingFiller.Create;
   try
     Filler.FailRow := -1; // Never
     Filler.Delay := 10;
 
-    // Each polygon is a chunk. The first one takes a long time, so the others have to wait
+    // Most polygons are a chunk. The first one takes a long time, so the others have to wait
     // in one of the bands. There are more of them than the renderer can keep track of.
     Renderer.MinParallelPixels := 0;
     Scene := MakeMixedScene(1000, 36, FFiller);
     Scene[0] := MakeShape(PolyPolygon(Circle(160, 120, 5, 12)), clRed32);
     Scene[0].Filler := Filler;
     for i := 1 to 3 do
-      CheckBatch(Format('Batch %d', [i]), Scene);
+    begin
+      FExpected.Clear(BackgroundColor);
+      FActual.Clear(BackgroundColor);
+      DrawShape(Reference, Scene[0]);
+      Renderer.BeginDraw;
+      try
+        for j := 0 to High(Scene) do
+        begin
+          DrawShape(Renderer, Scene[j]);
+          // Gives the threads time to finish. If all of them are busy the chunks are larger.
+          if (j > 0) then
+            DrawShape(Reference, Scene[j]);
+        end;
+      finally
+        Renderer.EndDraw;
+      end;
+      CheckSameBitmap(FExpected, FActual, Format('Batch %d', [i]));
+    end;
   finally
     Filler.Free;
+    Reference.Free;
   end;
 end;
 

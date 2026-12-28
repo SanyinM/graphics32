@@ -216,6 +216,7 @@ type
     FCommand: PVPR3Command;             // Current command
     FAlphaValues: PColor32Array;
     FAlphaCapacity: Integer;
+    FNextBand: Integer;                 // Where TakeBand continues
 {$HINTS OFF}
     FPadding: array[0..63] of Byte;     // False sharing
 {$HINTS ON}
@@ -259,7 +260,7 @@ type
     function EnoughWork(DefaultPixels: Integer): Boolean;
     procedure StartJob;
     procedure Publish;
-    function TakeBand(out Band: Integer): Boolean;
+    function TakeBand(Worker: TVPR3Worker; out Band: Integer): Boolean;
     procedure RenderChunks(Worker: TVPR3Worker; Band, Last: Integer);
     procedure RenderBand(Worker: TVPR3Worker; Band: Integer);
     procedure RenderBands(Index: Integer);
@@ -328,6 +329,9 @@ const
   DefaultMinChunkPixels = 250000;
   // If none of the threads is waiting for work. Larger chunks take less time.
   DefaultBusyChunkPixels = 1000000;
+
+  // Bands that TakeBand compares. Looking at all of them takes too long if there are many.
+  MaxTakeBands = 64;
 
   // All chunks together, in bytes
   MaxChunkMemory = 16 * 1024 * 1024;
@@ -907,7 +911,7 @@ begin
 
   // Small chunks only if a thread has nothing to do
   if (FRenderWhileRecording) and (FBatchLevel > 0) and (EnoughWork(DefaultMinChunkPixels)) and
-    ((not FJobActive) or (FBusy < FJobThreads - 1) or (EnoughWork(DefaultBusyChunkPixels))) then
+    ((not FJobActive) or (FBusy < FJobThreads - 1) or (FChunk.FWork >= DefaultBusyChunkPixels)) then
   begin
     if (not FJobActive) then
       StartJob;
@@ -1054,16 +1058,23 @@ end;
 
 //------------------------------------------------------------------------------
 
-// The band with the most work, but not if another thread renders it
-function TPolygonRenderer32VPR3MT.TakeBand(out Band: Integer): Boolean;
+// The band with the most work, but not if another thread renders it. Only compares the next
+// MaxTakeBands bands, more if none of them has any work.
+function TPolygonRenderer32VPR3MT.TakeBand(Worker: TVPR3Worker; out Band: Integer): Boolean;
 var
-  i: Integer;
+  i, Count, First, Last: Integer;
   Work, MaxWork: Single;
 begin
   repeat
     Band := -1;
     MaxWork := -1;
-    for i := FFirstBand to FLastBand do
+    First := FFirstBand;
+    Last := FLastBand;
+    i := Worker.FNextBand;
+    for Count := 1 to Last - First + 1 do
+    begin
+      if (i < First) or (i > Last) then
+        i := First;
       if (FPublished[i].Last <> FBands[i].Rendered.Last) and (FBands[i].Locked = 0) then
       begin
         Work := FPublished[i].Work - FBands[i].Rendered.Work;
@@ -1073,8 +1084,13 @@ begin
           Band := i;
         end;
       end;
+      if (Count >= MaxTakeBands) and (Band >= 0) then
+        break;
+      Inc(i);
+    end;
     if (Band < 0) then
       Exit(False);
+    Worker.FNextBand := Band + 1;
   until (AtomicCompareExchange(FBands[Band].Locked, 1, 0) = 0);
   Result := True;
 end;
@@ -1139,7 +1155,7 @@ begin
   SetRoundingModes(FRounding);
   AtomicAdd(FBusy, 1);
   try
-    while (TakeBand(Band)) do
+    while (TakeBand(FWorkers[Index], Band)) do
       RenderBand(FWorkers[Index], Band);
   finally
     AtomicAdd(FBusy, -1);
@@ -1151,7 +1167,7 @@ procedure TPolygonRenderer32VPR3MT.Help;
 var
   Band: Integer;
 begin
-  if (TakeBand(Band)) then
+  if (TakeBand(FWorkers[0], Band)) then
     RenderBand(FWorkers[0], Band)
   else
     TThread.Yield;
