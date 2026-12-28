@@ -215,6 +215,7 @@ type
     FRowSize: NativeInt;
     FSpans: PVPR3Span;                  // Stored after FRuns
     FRuns: PInteger;                    // Runs of a row, stored after FRow
+    FMaxValueCount: Integer;
     FActive: Boolean;
     FList: TVPR3PolygonList;
 {$HINTS OFF}
@@ -231,6 +232,8 @@ type
 
     // Allocate the buffers in advance, for polygons up to this size. Optional.
     procedure Reserve(Width, RowCount: Integer);
+    // Largest ValueCount passed to RenderSpans, see Reserve
+    property MaxValueCount: Integer read FMaxValueCount;
 
     // Max VPR3BandHeight rows
     procedure RenderRows(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
@@ -2924,6 +2927,7 @@ begin
     GrowBuffer(FMapMemory, FMapSize, Size);
     FMap := AlignBuffer(FMapMemory);
   end;
+  FMaxValueCount := MaxValues + Blocks * BlockSize;
   // Two values per run, at most one run per five blocks
   Size := FBuffer.Stride + MaxValues * SizeOf(Single) + (Blocks + 2) * SizeOf(Integer) +
     (MaxSpans + Blocks) * SizeOf(TVPR3Span);

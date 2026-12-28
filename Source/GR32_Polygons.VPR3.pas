@@ -809,7 +809,7 @@ begin
     for i := 0 to Count - 1 do
     begin
       FWorkers[i].FRasterizer.Reserve(FMaxWidth, FBandSize);
-      FWorkers[i].GetAlphaBuffer(FMaxWidth + LCDWeightPadding);
+      FWorkers[i].GetAlphaBuffer(FWorkers[i].FRasterizer.MaxValueCount + LCDWeightPadding);
     end;
 end;
 

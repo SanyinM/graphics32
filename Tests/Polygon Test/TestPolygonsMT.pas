@@ -105,6 +105,9 @@ type
     procedure ContinueAfterException;
     procedure FreedInsideBatch;
     procedure TwoRenderers;
+{$ifndef FPC}
+    procedure NoAllocationsInThreads;
+{$endif}
   end;
 
   // Tests for the LCD renderers
@@ -117,6 +120,9 @@ type
 implementation
 
 uses
+{$ifndef FPC}
+  Windows,
+{$endif}
   SysUtils,
   Math,
 
@@ -901,6 +907,41 @@ end;
 
 //------------------------------------------------------------------------------
 //
+//      Memory manager that counts the allocations in other threads
+//
+//------------------------------------------------------------------------------
+{$ifndef FPC}
+var
+  OldMemoryManager: TMemoryManagerEx;
+  ThreadAllocations: Integer;
+
+procedure CountAllocation;
+begin
+  if (GetCurrentThreadId <> MainThreadID) then
+    AtomicAdd(ThreadAllocations, 1);
+end;
+
+function CountingGetMem(Size: NativeInt): Pointer;
+begin
+  CountAllocation;
+  Result := OldMemoryManager.GetMem(Size);
+end;
+
+function CountingReallocMem(P: Pointer; Size: NativeInt): Pointer;
+begin
+  CountAllocation;
+  Result := OldMemoryManager.ReallocMem(P, Size);
+end;
+
+function CountingAllocMem(Size: NativeInt): Pointer;
+begin
+  CountAllocation;
+  Result := OldMemoryManager.AllocMem(Size);
+end;
+{$endif}
+
+//------------------------------------------------------------------------------
+//
 //      TTestPolygonsMTRecording
 //
 //------------------------------------------------------------------------------
@@ -1146,6 +1187,56 @@ begin
     Bitmap.Free;
   end;
 end;
+
+{$ifndef FPC}
+procedure TTestPolygonsMTRecording.NoAllocationsInThreads;
+var
+  MemoryManager: TMemoryManagerEx;
+  Scenes: array[0..1] of TScene;
+  NewRenderer: TCustomPolygonRenderer32MT;
+  i, j, k: Integer;
+begin
+  // The calling thread must allocate all the buffers in advance. If the threads do it
+  // themselves, all at the same time, the memory manager puts them to sleep. Then the first
+  // batches of a new renderer are correct, but up to 20 times slower.
+  Scenes[0] := MakeMixedScene(200, 40, FFiller);
+  Scenes[1] := MakeComplexScene(20);
+
+  // Create the threads
+  DrawBatch(Renderer, Scenes[0]);
+
+  GetMemoryManager(OldMemoryManager);
+  MemoryManager := OldMemoryManager;
+  MemoryManager.GetMem := CountingGetMem;
+  MemoryManager.ReallocMem := CountingReallocMem;
+  MemoryManager.AllocMem := CountingAllocMem;
+
+  ThreadAllocations := 0;
+  SetMemoryManager(MemoryManager);
+  try
+    // A thread can be too late to get any work, so try it more than once
+    for i := 1 to 20 do
+      for j := 0 to High(Scenes) do
+      begin
+        NewRenderer := RendererClass.Create;
+        try
+          NewRenderer.Bitmap := FActual;
+          NewRenderer.ThreadCount := 4;
+          NewRenderer.MinParallelPixels := 0;
+          TPolygonRenderer32VPR3MT(NewRenderer).RenderWhileRecording := Odd(i);
+          for k := 1 to 3 do
+            DrawBatch(NewRenderer, Scenes[j]);
+        finally
+          NewRenderer.Free;
+        end;
+      end;
+  finally
+    SetMemoryManager(OldMemoryManager);
+  end;
+
+  CheckEquals(0, ThreadAllocations, 'Allocations in the threads');
+end;
+{$endif}
 
 //------------------------------------------------------------------------------
 //
