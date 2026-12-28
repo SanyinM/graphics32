@@ -87,7 +87,7 @@ The rows are independent of each other, so the bands can be rendered by differen
 
 * No two threads write to the same row.
 * A row gets the same result no matter which thread renders it, or how the bands are split. The pixels are exactly the same as with a single thread.
-* If a polygon is higher than a band and has more than 32 points, the top and bottom of every 16 edges are stored first (`CalcRanges`). A thread can then skip most of the edges in other bands.
+* The top and bottom of every contour are stored, so a thread can skip the contours in other bands, e.g. most of the letters of a text. If a contour is higher than 32 rows and the polygon has more than 32 points, the top and bottom of every 16 edges are stored too (`CalcRanges`).
 
 Between `BeginDraw` and `EndDraw` the threads don't wait until everything has been recorded. When they are idle and there is enough to do, they start with what has been recorded so far, while the calling thread records the next polygons in a second list:
 
@@ -105,12 +105,12 @@ TPolygonRenderer32VPR3.PolyPolygonFS
 ├─ TVPR3PolygonList.Add
 │  ├─ CopyContour               copy the points, get the bounds of the contour
 │  ├─ CopyNeeded                if the contour is partly outside the clip rect
-│  └─ AddRanges                 larger polygons, or partly outside the clip rect
+│  └─ AddRanges                 if a contour is higher than 32 rows
 │     └─ CalcRanges             top and bottom of every 16 edges
 └─ TVPR3Rasterizer.RenderPolygon
    └─ RenderRows                for each band
       ├─ SetupBand
-      ├─ AddContours            skips ranges in other bands
+      ├─ AddContours            skips contours and ranges in other bands
       │  ├─ AddEdges            several edges at once, 4 rows at a time with SSE2
       │  └─ AddClippedEdges     if partly outside the clip rect
       │     ├─ AddEdges         the edges that are inside

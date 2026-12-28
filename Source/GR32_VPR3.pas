@@ -133,6 +133,14 @@ type
     FirstRange: Integer;                // -1 = none, see AddRanges
   end;
 
+  TVPR3Contour = record
+    EdgeCount: Integer;
+    // The bits of a Single like in TVPR3Range, but not relative to the polygon. Negative
+    // values are 0.
+    Top, Bottom: Integer;
+    Clipped: LongBool;                  // Partly outside the clip rect
+  end;
+
   // RangeSize edges that follow each other
   PVPR3Range = ^TVPR3Range;
   TVPR3Range = record
@@ -149,7 +157,7 @@ type
     FPoints: PFloatPointArray;          // First point of a contour = last point
     FPointCount: Integer;
     FPointCapacity: Integer;
-    FContours: array of Integer;        // Edges per contour
+    FContours: array of TVPR3Contour;
     FContourCount: Integer;
     FRanges: array of TVPR3Range;
     FRangeCount: Integer;
@@ -2625,8 +2633,11 @@ var
   Bounds: TBounds;
   MinX, MinY, MaxX, MaxY: Single;
   First, Last: PFloatPoint;
+  Contour: ^TVPR3Contour;
+  MaxHeight: Single;
 begin
   Result := False;
+  MaxHeight := 0;
 
   PointCount := FPointCount;
   for i := 0 to High(Points) do
@@ -2659,10 +2670,15 @@ begin
     First := @FPoints[FPointCount + PointCount];
     CopyContour(@Points[i][0], First, Count, Bounds);
 
-    MinX := Min(MinX, Bounds.Rect.Left);
-    MinY := Min(MinY, Bounds.Rect.Top);
-    MaxX := Max(MaxX, Bounds.Rect.Right);
-    MaxY := Max(MaxY, Bounds.Rect.Bottom);
+    // Min and Max are slow, they check for NaN
+    if (Bounds.Rect.Left < MinX) then
+      MinX := Bounds.Rect.Left;
+    if (Bounds.Rect.Top < MinY) then
+      MinY := Bounds.Rect.Top;
+    if (Bounds.Rect.Right > MaxX) then
+      MaxX := Bounds.Rect.Right;
+    if (Bounds.Rect.Bottom > MaxY) then
+      MaxY := Bounds.Rect.Bottom;
 
     // Completely outside
     if (Bounds.Rect.Right <= ClipRect.Left) or (Bounds.Rect.Left >= ClipRect.Right) or
@@ -2670,8 +2686,10 @@ begin
       continue;
 
     // Partly outside
-    if (Bounds.Rect.Left < ClipRect.Left) or (Bounds.Rect.Right > ClipRect.Right) or
-      (Bounds.Rect.Top < ClipRect.Top) or (Bounds.Rect.Bottom > ClipRect.Bottom) then
+    Contour := @FContours[FContourCount + Polygon.ContourCount];
+    Contour.Clipped := (Bounds.Rect.Left < ClipRect.Left) or (Bounds.Rect.Right > ClipRect.Right) or
+      (Bounds.Rect.Top < ClipRect.Top) or (Bounds.Rect.Bottom > ClipRect.Bottom);
+    if (Contour.Clipped) then
     begin
       Last := CopyNeeded(First, First, Count, ClipRect);
       Count := (PByte(Last) - PByte(First)) div SizeOf(TFloatPoint);
@@ -2679,7 +2697,16 @@ begin
         continue;
     end;
 
-    FContours[FContourCount + Polygon.ContourCount] := Count;
+    if (Bounds.Rect.Bottom - Bounds.Rect.Top > MaxHeight) then
+      MaxHeight := Bounds.Rect.Bottom - Bounds.Rect.Top;
+
+    Contour.EdgeCount := Count;
+    Contour.Top := PInteger(@Bounds.Rect.Top)^;
+    if (Contour.Top < 0) then
+      Contour.Top := 0;
+    Contour.Bottom := PInteger(@Bounds.Rect.Bottom)^;
+    if (Contour.Bottom < 0) then
+      Contour.Bottom := 0;
     Inc(Polygon.ContourCount);
     Inc(PointCount, Count + 1);
   end;
@@ -2713,7 +2740,8 @@ begin
   Polygon.Height := RoundUp(MaxY) - Polygon.Top;
 
   Polygon.FirstRange := -1;
-  if (Polygon.Clipped) or ((Polygon.Height > VPR3BandHeight) and (Polygon.PointCount > 2 * RangeSize)) then
+  // Low contours, e.g. text, are skipped as a whole
+  if (MaxHeight > VPR3BandHeight) and (Polygon.PointCount > 2 * RangeSize) then
     AddRanges(Polygon);
 
   Inc(FPointCount, Polygon.PointCount);
@@ -2846,33 +2874,47 @@ end;
 
 //------------------------------------------------------------------------------
 
-// Edges in rows Top..Bottom-1. AddEdges ignores the others in the same range.
+// Edges in rows Top..Bottom-1. AddEdges ignores the others in the same contour or range.
 procedure TVPR3Rasterizer.AddContours(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; Top, Bottom: Single);
 var
   i, Edge, First, Last: Integer;
+  AbsTop, AbsBottom: Single;
   Points: PFloatPointArray;
+  Contour: ^TVPR3Contour;
   Range: PVPR3Range;
 begin
   Points := @List.FPoints[Polygon.FirstPoint];
-  Edge := 0;
-  for i := Polygon.FirstContour to Polygon.FirstContour + Polygon.ContourCount - 1 do
+  Contour := @List.FContours[Polygon.FirstContour];
+  AbsTop := Polygon.Top + Top;
+  AbsBottom := Polygon.Top + Bottom;
+  Last := -1;
+  for i := 0 to Polygon.ContourCount - 1 do
   begin
-    Last := Edge + List.FContours[i];
-    if (Polygon.FirstRange < 0) then
-      AddEdges(FBuffer, @Points[Edge], Last - Edge)
-    else
-      while (Edge < Last) do
-      begin
-        First := Edge;
-        Range := @List.FRanges[Polygon.FirstRange + Edge shr RangeShift];
-        Edge := Min((Edge or (RangeSize - 1)) + 1, Last);
-        if (Range.Top < PInteger(@Bottom)^) and (Range.Bottom > PInteger(@Top)^) then
-          if (Range.Clipped <> 0) then
-            AddClippedEdges(FBuffer, @Points[First], Edge - First, Polygon.Bounds)
-          else
-            AddEdges(FBuffer, @Points[First], Edge - First);
-      end;
     Edge := Last + 1;
+    Last := Edge + Contour.EdgeCount;
+
+    if ((Contour.Top < PInteger(@AbsBottom)^) and (Contour.Bottom > PInteger(@AbsTop)^)) or (Polygon.Top < 0) then
+    begin
+      if (Polygon.FirstRange >= 0) then
+      begin
+        while (Edge < Last) do
+        begin
+          First := Edge;
+          Range := @List.FRanges[Polygon.FirstRange + Edge shr RangeShift];
+          Edge := Min((Edge or (RangeSize - 1)) + 1, Last);
+          if (Range.Top < PInteger(@Bottom)^) and (Range.Bottom > PInteger(@Top)^) then
+            if (Range.Clipped <> 0) then
+              AddClippedEdges(FBuffer, @Points[First], Edge - First, Polygon.Bounds)
+            else
+              AddEdges(FBuffer, @Points[First], Edge - First);
+        end;
+      end else
+      if (Contour.Clipped) then
+        AddClippedEdges(FBuffer, @Points[Edge], Last - Edge, Polygon.Bounds)
+      else
+        AddEdges(FBuffer, @Points[Edge], Last - Edge);
+    end;
+    Inc(Contour);
   end;
 end;
 
