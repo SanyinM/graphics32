@@ -174,6 +174,7 @@ type
       out Polygon: TVPR3Polygon; ScaleX: Single = 1): Boolean;
 
     property PointCount: Integer read FPointCount;
+    property PointCapacity: Integer read FPointCapacity;
   end;
 
   PVPR3Buffer = ^TVPR3Buffer;

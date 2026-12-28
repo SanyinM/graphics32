@@ -78,6 +78,8 @@ type
     // it runs Worker(0). AcquireWorkers fails if the thread pool can't be used.
     function AcquireWorkers(Count: Integer): Boolean;
     procedure StartWorkers(Count: Integer; Worker: TWorkerProc);
+    // There is more to do. Worker is called again in the threads where it has returned.
+    procedure NotifyWorkers(Count: Integer);
     function WorkersActive: Boolean;
     procedure FinishWorkers;
     procedure ReleaseWorkers;
@@ -125,6 +127,9 @@ var
 
 function AtomicAdd(var Target: Integer; Increment: Integer): Integer; {$IFDEF USEINLINING} inline; {$ENDIF}
 
+// Store Value if Target is Comparand. Returns the previous value.
+function AtomicCompareExchange(var Target: Integer; Value, Comparand: Integer): Integer; {$IFDEF USEINLINING} inline; {$ENDIF}
+
 function VolatileRead(var Value: Integer): Integer;
 
 
@@ -158,6 +163,15 @@ begin
   Result := InterlockedExchangeAdd(Target, Increment) + Increment;
 {$else}
   Result := AtomicIncrement(Target, Increment);
+{$ifend}
+end;
+
+function AtomicCompareExchange(var Target: Integer; Value, Comparand: Integer): Integer; {$IFDEF USEINLINING} inline; {$ENDIF}
+begin
+{$if defined(FPC)}
+  Result := InterlockedCompareExchange(Target, Value, Comparand);
+{$else}
+  Result := AtomicCmpExchange(Target, Value, Comparand);
 {$ifend}
 end;
 
@@ -243,6 +257,7 @@ type
     procedure Release;
     procedure CreateThreads(Count: Integer);
     procedure Start(Count: Integer; const Proc: TWorkerProc);
+    procedure Notify(Count: Integer);
     function Active: Boolean;
     procedure Finish;
     procedure Run(Count: Integer; const Proc: TWorkerProc);
@@ -468,8 +483,6 @@ end;
 
 // Start the job in all threads except the calling one
 procedure TVPRThreadPool.Start(Count: Integer; const Proc: TWorkerProc);
-var
-  i: Integer;
 begin
   FJobProc := Proc;
   FJobCount := Count;
@@ -477,6 +490,14 @@ begin
 
   // Open the job and wake the threads
   AtomicExchange(FState, JobOpen);
+  Notify(Count);
+end;
+
+// Wake the threads. Those that have already finished their part of the job do it again.
+procedure TVPRThreadPool.Notify(Count: Integer);
+var
+  i: Integer;
+begin
   AtomicIncrement(FGeneration);
   for i := 0 to Count - 2 do
     FThreads[i].Wake;
@@ -670,6 +691,13 @@ procedure TCustomPolygonRenderer32MT.StartWorkers(Count: Integer; Worker: TWorke
 begin
 {$if defined(USE_THREAD_POOL)}
   GThreadPool.Start(Count, Worker);
+{$ifend}
+end;
+
+procedure TCustomPolygonRenderer32MT.NotifyWorkers(Count: Integer);
+begin
+{$if defined(USE_THREAD_POOL)}
+  GThreadPool.Notify(Count);
 {$ifend}
 end;
 

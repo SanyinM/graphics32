@@ -89,14 +89,20 @@ The rows are independent of each other, so the bands can be rendered by differen
 * A row gets the same result no matter which thread renders it, or how the bands are split. The pixels are exactly the same as with a single thread.
 * The top and bottom of every contour are stored, so a thread can skip the contours in other bands, e.g. most of the letters of a text. If a contour is higher than 32 rows and the polygon has more than 32 points, the top and bottom of every 16 edges are stored too (`CalcRanges`).
 
-Between `BeginDraw` and `EndDraw` the threads don't wait until everything has been recorded. When they are idle and there is enough to do, they start with what has been recorded so far, while the calling thread records the next polygons in a second list:
+Between `BeginDraw` and `EndDraw` the threads don't wait until everything has been recorded. As soon as there is enough to do, the polygons recorded so far (a chunk) are passed to the threads, while the calling thread records the next ones in another chunk:
 
 ```
-Calling thread   record 1 | record 2 | record 3 | EndDraw: help, render the rest
-Other threads             | render 1 | render 2 | render 3
+Calling thread   record 1 | record 2        | record 3        | EndDraw: help, render the rest
+Thread 1                  | band 0, chunk 1                   | band 0, chunks 2 and 3
+Thread 2                  | band 1, chunk 1 | band 1, chunk 2 | band 2, chunks 1 to 3
 ```
 
-A part is always finished before the next one starts, so the drawing order is kept and the pixels are the same. This can be turned off with `RenderWhileRecording`.
+The threads don't wait for each other either. Each band has its own position in the list of chunks. A free thread takes the band with the most work that nobody else renders, and draws everything that has been recorded for it so far. So a band that takes a long time, e.g. because most of the text is there, doesn't hold up the others. Only one thread at a time renders a band, so the drawing order is kept and the pixels are the same.
+
+* The chunks are small if a thread has nothing to do, and larger if all of them are busy.
+* A chunk is used again when all of its bands have been rendered. All chunks together use about 16 MB, or `MaxMemory` if that is less. When there is no more memory the calling thread helps with the rendering until a chunk is free.
+
+This can be turned off with `RenderWhileRecording`.
 
 ## Call tree
 
@@ -226,6 +232,16 @@ Rendering all spans of a band at once was added later. The gain for VPR3 and VPR
 | Text | -3 to 6 % |
 | Small circles | 2-11 % |
 
+Rendering the bands independently of each other was added later, before that each chunk had to be finished before the next one. The gain for VPR3MT, with prepared polygons (100 per batch, 6 threads, Win64, three scenes per test):
+
+| Test | 734 x 353 | 1920 x 1080 | 3840 x 2160 |
+|---|---:|---:|---:|
+| Text | 23-32 % | 11-34 % | 17-36 % |
+| Small circles | 14-18 % | 4-6 % | -7 to -6 % |
+| Splines | -3 to 1 % | 2-3 % | 5-6 % |
+| Ellipses | 2-4 % | -5 to -1 % | -5 to 3 % |
+| Thin and thick lines | 2-6 % | -2 to 1 % | -4 to -2 % |
+
 **Memory**, peak in KB, 1920 x 1080 pixels, Win64:
 
 | Scene | VPR | VPR3 | VPRMT | VPR3MT |
@@ -236,6 +252,8 @@ Rendering all spans of a band at once was added later. The gain for VPR3 and VPR
 | 100 texts | 415 | 282 | 15447 | 7922 |
 
 The array for the spans of a band, added later, needs about 50 KB more for VPR3 and 200-400 KB more for VPR3MT with 6 threads.
+
+The independent bands, also added later, make little difference for 100 polygons. For 1000 small circles VPR3MT keeps 12-13 MB instead of 5 MB, for 1000 texts it's less than before.
 
 ## Good to know
 

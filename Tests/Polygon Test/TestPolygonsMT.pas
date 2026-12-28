@@ -99,6 +99,7 @@ type
   TTestPolygonsMTRecording = class(TCustomTestPolygonsMT)
   published
     procedure SamePixels;
+    procedure ManyChunks;
     procedure StartsBeforeEndDraw;
     procedure FlushWaits;
     procedure FillersStartedOnce;
@@ -146,6 +147,7 @@ type
   TFailingFiller = class(TCustomPolygonFiller)
   private
     FFailRow: Integer;
+    FDelay: Integer;
     FActive: Integer;
     FStarted: Integer;
     procedure DoFillLine(Dst: PColor32; DstX, DstY, Length: Integer; AlphaValues: PColor32; CombineMode: TCombineMode);
@@ -156,6 +158,7 @@ type
     procedure EndRendering; override;
 
     property FailRow: Integer read FFailRow write FFailRow;
+    property Delay: Integer read FDelay write FDelay; // Milliseconds per row
     property Active: Integer read FActive; // BeginRendering calls without a matching EndRendering
     property Started: Integer read FStarted; // BeginRendering calls
   end;
@@ -183,6 +186,8 @@ procedure TFailingFiller.DoFillLine(Dst: PColor32; DstX, DstY, Length: Integer; 
 begin
   if (DstY = FFailRow) then
     raise EFillerError.CreateFmt('Filler failed in row %d', [DstY]);
+  if (FDelay > 0) then
+    Sleep(FDelay);
 
   FillLongword(Dst^, Length, clRed32);
 end;
@@ -979,6 +984,30 @@ begin
         end;
         CheckSameBitmap(FExpected, FActual, Format('MinParallelPixels=%d, batch %d', [MinPixels[i], j]));
       end;
+  end;
+end;
+
+procedure TTestPolygonsMTRecording.ManyChunks;
+var
+  Filler: TFailingFiller;
+  Scene: TScene;
+  i: Integer;
+begin
+  Filler := TFailingFiller.Create;
+  try
+    Filler.FailRow := -1; // Never
+    Filler.Delay := 10;
+
+    // Each polygon is a chunk. The first one takes a long time, so the others have to wait
+    // in one of the bands. There are more of them than the renderer can keep track of.
+    Renderer.MinParallelPixels := 0;
+    Scene := MakeMixedScene(1000, 36, FFiller);
+    Scene[0] := MakeShape(PolyPolygon(Circle(160, 120, 5, 12)), clRed32);
+    Scene[0].Filler := Filler;
+    for i := 1 to 3 do
+      CheckBatch(Format('Batch %d', [i]), Scene);
+  finally
+    Filler.Free;
   end;
 end;
 
