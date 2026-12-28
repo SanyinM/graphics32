@@ -443,6 +443,7 @@ end;
 procedure TVPRThreadPool.CreateThreads(Count: Integer);
 var
   i: Integer;
+  Thread: TVPRPoolThread;
 begin
   // A DLL can't wait for its threads while it's being unloaded, so keep it loaded
   if (IsLibrary) and (FThreads = nil) then
@@ -451,10 +452,11 @@ begin
   while (Length(FThreads) < Count - 1) do
   begin
     i := Length(FThreads);
+    Thread := TVPRPoolThread.Create(Self, i + 1);
     SetLength(FThreads, i + 1);
-    FThreads[i] := TVPRPoolThread.Create(Self, i + 1);
-    FThreads[i].FSeen := FGeneration;
-    FThreads[i].Start;
+    FThreads[i] := Thread;
+    Thread.FSeen := FGeneration;
+    Thread.Start;
   end;
 end;
 
