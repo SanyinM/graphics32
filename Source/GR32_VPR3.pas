@@ -326,9 +326,6 @@ var
   // Cumulative sum of Count blocks. Clears Src and Map.
   SumBlocks: procedure(Src, Dst: PSingleArray; Map: PByte; Count: Integer; Sum: Single);
 
-  // One bit per pixel of a block, set if visible
-  FindVisible: function(Values: PSingleArray): Integer;
-
   // The marked blocks of a row, together with the gaps shorter than MinGapBlocks.
   // Writes First and Last + 1 of each run to Runs. Returns the end of the list.
   FindRuns: function(Map: PByte; Count: Integer; Runs: PInteger): PInteger;
@@ -339,34 +336,6 @@ var
   // Copy a contour without the points that are not needed. Src = Dst is ok.
   // Count: Number of edges. Returns the last point written.
   CopyNeeded: function(Src, Dst: PFloatPoint; Count: Integer; const Bounds: TFloatRect): PFloatPoint;
-
-
-//------------------------------------------------------------------------------
-//
-//      FirstBit / LastBit
-//
-//------------------------------------------------------------------------------
-var
-  // First and last bit set. 8 and -1 if none.
-  FirstBit, LastBit: array[0..255] of ShortInt;
-
-procedure SetupBits;
-var
-  i, j: Integer;
-begin
-  for i := 0 to 255 do
-  begin
-    FirstBit[i] := BlockSize;
-    LastBit[i] := -1;
-    for j := 0 to BlockSize - 1 do
-      if (i and (1 shl j) <> 0) then
-      begin
-        LastBit[i] := j;
-        if (FirstBit[i] = BlockSize) then
-          FirstBit[i] := j;
-      end;
-  end;
-end;
 
 
 //------------------------------------------------------------------------------
@@ -2163,90 +2132,6 @@ end;
 
 //------------------------------------------------------------------------------
 //
-//      FindVisible
-//
-//------------------------------------------------------------------------------
-function FindVisible_Pas(Values: PSingleArray): Integer;
-const
-  // $3A800000 = MinCoverage (1/1024) as Single. Anything from there on sets bit 31.
-  Bias = Cardinal($80000000 - $3A800000);
-var
-  Bits: PCardinal;
-begin
-  (*
-  ** Left side of a shape:
-  **
-  **    Pixel       0    1    2    3    4    5    6    7
-  **    Coverage    0    0    0    0    0    0.3  0.9  1
-  **    Bit         0    0    0    0    0    1    1    1
-  **
-  ** Result = $E0, FirstBit[$E0] = 5, LastBit[$E0] = 7
-  *)
-
-  //  Result := 0;
-  //  for i := 0 to BlockSize - 1 do
-  //    if (Abs(Values[i]) >= MinCoverage) then
-  //      Result := Result or (1 shl i);
-
-  // Faster than loop:
-  // Same as Abs(Values[i]) >= MinCoverage. Positive floats sort like integers.
-  Bits := PCardinal(Values);
-  Result := Integer(
-    (((Bits[0] and $7FFFFFFF) + Bias) shr 31) or
-    (((Bits[1] and $7FFFFFFF) + Bias) shr 31 shl 1) or
-    (((Bits[2] and $7FFFFFFF) + Bias) shr 31 shl 2) or
-    (((Bits[3] and $7FFFFFFF) + Bias) shr 31 shl 3) or
-    (((Bits[4] and $7FFFFFFF) + Bias) shr 31 shl 4) or
-    (((Bits[5] and $7FFFFFFF) + Bias) shr 31 shl 5) or
-    (((Bits[6] and $7FFFFFFF) + Bias) shr 31 shl 6) or
-    (((Bits[7] and $7FFFFFFF) + Bias) shr 31 shl 7));
-end;
-
-
-{$if defined(VPR3_SSE2)}
-const
-  // Not aligned
-  MinCoverage4: array[0..3] of Single = (MinCoverage, MinCoverage, MinCoverage, MinCoverage);
-
-function FindVisible_SSE2(Values: PSingleArray): Integer;
-asm
-{$if defined(TARGET_x64)}
-  // RCX <- Values
-        PCMPEQD   XMM2, XMM2
-        PSRLD     XMM2, 1                       // $7FFFFFFF
-        MOVUPS    XMM3, [MinCoverage4]
-        MOVAPS    XMM0, [RCX]
-        MOVAPS    XMM1, [RCX + 16]
-        ANDPS     XMM0, XMM2
-        ANDPS     XMM1, XMM2
-        CMPNLTPS  XMM0, XMM3
-        CMPNLTPS  XMM1, XMM3
-        MOVMSKPS  EDX, XMM1
-        MOVMSKPS  EAX, XMM0
-        LEA       EDX, [EDX * 8]
-        LEA       EAX, [EAX + EDX * 2]
-{$else}
-  // EAX <- Values
-        PCMPEQD   XMM2, XMM2
-        PSRLD     XMM2, 1                       // $7FFFFFFF
-        MOVUPS    XMM3, [MinCoverage4]
-        MOVAPS    XMM0, [EAX]
-        MOVAPS    XMM1, [EAX + 16]
-        ANDPS     XMM0, XMM2
-        ANDPS     XMM1, XMM2
-        CMPNLTPS  XMM0, XMM3
-        CMPNLTPS  XMM1, XMM3
-        MOVMSKPS  EDX, XMM1
-        MOVMSKPS  EAX, XMM0
-        LEA       EDX, [EDX * 8]
-        LEA       EAX, [EAX + EDX * 2]
-{$ifend}
-end;
-{$ifend}
-
-
-//------------------------------------------------------------------------------
-//
 //      FindRuns
 //
 //------------------------------------------------------------------------------
@@ -2996,36 +2881,28 @@ end;
 // Fillers and LCD. Only the visible pixels, other pixels matter for some fillers
 // (TClearPolygonFiller).
 procedure RenderVisible(const Span: TVPR3Span; const RenderSpan: TRenderSpanProc; Data: Pointer);
+const
+  // Abs(Value) >= MinCoverage. Positive floats sort like integers, faster on x86.
+  AbsMask = $7FFFFFFF;
+  MinBits = $3A800000;                  // MinCoverage as Single
 var
-  FirstMask, LastMask, First, Last: Integer; // First and Last: Pixels, start of the block
-  Values: PSingleArray;
+  First, Last: Integer;
+  Bits: PIntegerArray;
   Visible: TValueSpan;
 begin
-  Values := PSingleArray(Span.Values);
+  Bits := PIntegerArray(Span.Values);
   First := 0;
-  Last := (Span.Count - 1) and (not (BlockSize - 1));
-
-  FirstMask := FindVisible(@Values[First]);
-  while (FirstMask = 0) do
-  begin
-    Inc(First, BlockSize);
-    if (First > Last) then
-      Exit;
-    FirstMask := FindVisible(@Values[First]);
-  end;
-  LastMask := FindVisible(@Values[Last]);
-  while (LastMask = 0) do
-  begin
-    Dec(Last, BlockSize);
-    LastMask := FindVisible(@Values[Last]);
-  end;
-
-  Inc(First, FirstBit[FirstMask]);
-  Last := Min(Last + LastBit[LastMask], Span.Count - 1);
+  Last := Span.Count - 1;
+  while (First <= Last) and (Bits[First] and AbsMask < MinBits) do
+    Inc(First);
+  if (First > Last) then
+    Exit;
+  while (Bits[Last] and AbsMask < MinBits) do
+    Dec(Last);
 
   Visible.LowX := Span.X + First;
   Visible.HighX := Span.X + Last;
-  Visible.Values := @Values[First];
+  Visible.Values := @Bits[First];
   RenderSpan(Data, Visible, Span.Y);
 end;
 
@@ -3243,7 +3120,6 @@ begin
   Registry.RegisterBinding(@@AddEdges, 'AddEdges');
   Registry.RegisterBinding(@@CalcRanges, 'CalcRanges');
   Registry.RegisterBinding(@@SumBlocks, 'SumBlocks');
-  Registry.RegisterBinding(@@FindVisible, 'FindVisible');
   Registry.RegisterBinding(@@FindRuns, 'FindRuns');
   Registry.RegisterBinding(@@SolidWinding, 'SolidWinding');
   Registry.RegisterBinding(@@CopyNeeded, 'CopyNeeded');
@@ -3252,7 +3128,6 @@ begin
   Registry[@@AddEdges].Add(     @AddEdges_Pas,          [isPascal]).Name := 'AddEdges_Pas';
   Registry[@@CalcRanges].Add(   @CalcRanges_Pas,        [isPascal]).Name := 'CalcRanges_Pas';
   Registry[@@SumBlocks].Add(    @SumBlocks_Pas,         [isPascal]).Name := 'SumBlocks_Pas';
-  Registry[@@FindVisible].Add(  @FindVisible_Pas,       [isPascal]).Name := 'FindVisible_Pas';
   Registry[@@FindRuns].Add(     @FindRuns_Pas,          [isPascal]).Name := 'FindRuns_Pas';
   Registry[@@SolidWinding].Add( @SolidWinding_Pas,      [isPascal]).Name := 'SolidWinding_Pas';
   Registry[@@CopyNeeded].Add(   @CopyNeeded_Pas,        [isPascal]).Name := 'CopyNeeded_Pas';
@@ -3262,7 +3137,6 @@ begin
   Registry[@@AddEdges].Add(     @AddEdges_SSE2,         [isSSE2]).Name := 'AddEdges_SSE2';
   Registry[@@CalcRanges].Add(   @CalcRanges_SSE2,       [isSSE2]).Name := 'CalcRanges_SSE2';
   Registry[@@SumBlocks].Add(    @SumBlocks_SSE2,        [isSSE2]).Name := 'SumBlocks_SSE2';
-  Registry[@@FindVisible].Add(  @FindVisible_SSE2,      [isSSE2]).Name := 'FindVisible_SSE2';
   Registry[@@FindRuns].Add(     @FindRuns_SSE2,         [isSSE2]).Name := 'FindRuns_SSE2';
   Registry[@@SolidWinding].Add( @SolidWinding_SSE2,     [isSSE2]).Name := 'SolidWinding_SSE2';
   Registry[@@CopyNeeded].Add(   @CopyNeeded_SSE2,       [isSSE2]).Name := 'CopyNeeded_SSE2';
@@ -3274,7 +3148,6 @@ end;
 //------------------------------------------------------------------------------
 
 initialization
-  SetupBits;
   RegisterBindings;
 
 end.

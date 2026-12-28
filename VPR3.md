@@ -123,7 +123,7 @@ TPolygonRenderer32VPR3.PolyPolygonFS
          └─ RenderVisible       fillers and LCD, trims the ends, calls RenderSpan
 ```
 
-`CopyContour`, `CopyNeeded`, `CalcRanges`, `AddEdges`, `SumBlocks`, `FindVisible`, `FindRuns` and `SolidWinding` have a Pascal and an SSE2 version, see [CPU Feature Detection](docs/guide/cpu-feature-detection.md). Only the Pascal versions are used with FPC.
+`CopyContour`, `CopyNeeded`, `CalcRanges`, `AddEdges`, `SumBlocks`, `FindRuns` and `SolidWinding` have a Pascal and an SSE2 version, see [CPU Feature Detection](docs/guide/cpu-feature-detection.md). Only the Pascal versions are used with FPC.
 
 ## Usage
 
