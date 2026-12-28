@@ -2717,10 +2717,11 @@ begin
   if (PointCount = 0) then
     Exit;
 
-  // NaN or infinity in one of the points, can't render that
-  if (not (Abs(Bounds.Sum[0]) <= MaxSingle)) or (not (Abs(Bounds.Sum[1]) <= MaxSingle)) or
-    (not (Abs(Bounds.Sum[2]) <= MaxSingle)) or (not (Abs(Bounds.Sum[3]) <= MaxSingle)) then
-    Exit;
+  // NaN or infinity in one of the points, can't render that. Test the bits,
+  // FPC replaces "not (NaN <= X)" with "NaN > X".
+  for i := 0 to 3 do
+    if (PInteger(@Bounds.Sum[i])^ and $7F800000 = $7F800000) then
+      Exit;
 
   Polygon.Clipped := (MinX < ClipRect.Left) or (MinY < ClipRect.Top) or (MaxX > ClipRect.Right) or (MaxY > ClipRect.Bottom);
   if (Polygon.Clipped) then
@@ -3045,10 +3046,10 @@ begin
           Span.Values := Dst;
           Inc(Span);
           // Only the first one is used, but alpha is calculated for all of them
-          PIntegerArray(Dst)[0] := PInteger(@Sum)^;
-          PIntegerArray(Dst)[1] := PInteger(@Sum)^;
-          PIntegerArray(Dst)[2] := PInteger(@Sum)^;
-          PIntegerArray(Dst)[3] := PInteger(@Sum)^;
+          PInteger(Dst)[0] := PInteger(@Sum)^;
+          PInteger(Dst)[1] := PInteger(@Sum)^;
+          PInteger(Dst)[2] := PInteger(@Sum)^;
+          PInteger(Dst)[3] := PInteger(@Sum)^;
           Inc(Dst, 4);
         end;
         Start := Run[0];

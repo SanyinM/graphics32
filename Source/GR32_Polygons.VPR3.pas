@@ -38,6 +38,7 @@ uses
   Classes,
   Math,
   GR32,
+  GR32_LowLevel,
   GR32_Polygons,
   GR32_Polygons.Threading,
   GR32_VPR,
@@ -317,8 +318,7 @@ implementation
 
 uses
   Types,
-  GR32_Blend,
-  GR32_LowLevel;
+  GR32_Blend;
 
 type
   TBitmap32Access = class(TCustomBitmap32);
