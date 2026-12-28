@@ -640,7 +640,10 @@ end;
 initialization
 
 finalization
-  GThreadPool.Free;
+  // In a DLL Windows has already ended the threads. TThread.Free would wait forever
+  // for a thread that was ended before it started.
+  if (not IsLibrary) then
+    GThreadPool.Free;
   GThreadPool := nil;
 {$ifend}
 end.
