@@ -115,6 +115,8 @@ uses
 const
   VPR3BandHeight = 32;                  // Rows per band
   CacheLineSize = 64;
+  MaxPieces = 64;                       // List of AddEdges_SSE2
+  DirectEdges = 4;                      // No list up to this number of edges
 
 type
   PFloatPointArray = GR32.PFloatPointArray;
@@ -180,13 +182,28 @@ type
   PVPR3Buffer = ^TVPR3Buffer;
   TVPR3Buffer = record
     // Used by the SSE2 code, keep the vectors aligned to 16 bytes
-    Origin: array[0..3] of Single;      // Left, Top, 0, 0
-    X0, Y0, Y1, K, InvK, Sign: array[0..3] of Single;
-    Column: array[0..3] of Integer;
-    MinX, MaxX, Slope, HalfSlope: Single;
+    Origin: array[0..3] of Single;      // Left, Top, Left, Top
+    X0, Y0, Y1, Sign, K, Slope, HalfSlope, InvK, MinX, MaxX, D, Xl, Xr: array[0..3] of Single;
+    Flat, Index, LastPixel, Column: array[0..3] of Integer;
     FirstRow, LastRow: array[0..3] of Single; // FirstRow <= Y < LastRow
-    One, Half, Four, Ramp, Tiny: array[0..3] of Single;
+    BlocksPerRow: array[0..3] of Single; // MapStride, exact up to 2^24 blocks per band
+    One, Half, Four, Ramp, Tiny, MinDY, Huge, Margin: array[0..3] of Single;
+    IntOne, Two, SlotRamp, UnusedSlots: array[0..3] of Integer;
     AbsMask: array[0..3] of Cardinal;
+    // Four edges
+    PixelValues: array[0..7] of Single;
+    PixelPositions, PieceCounts, OtherCounts: array[0..3] of Integer;
+    EdgeRows, Top, Bottom: array[0..3] of Single;
+    // Pieces with more than one pixel
+    PieceRows: array[0..MaxPieces + 23] of Single;
+    PieceEdges, PieceSlots: array[0..MaxPieces + 23] of Integer;
+    // Results of all pieces, in the original order
+    Values4: array[0..(MaxPieces + 24) * 4 - 1] of Single;
+    Positions, LastPixels: array[0..MaxPieces + 23] of Integer;
+    Slopes: array[0..MaxPieces + 23] of Single;
+    Lane, Long, MaxCount, SaveP, SaveCount: Integer;
+    BandValues: PByte;
+    BandMap: PByte;
     Values: PByte;                      // Row 0 of the polygon, can be outside the buffer
     Map: PByte;
     Stride: NativeInt;                  // Bytes per row
@@ -752,9 +769,21 @@ end;
 //------------------------------------------------------------------------------
 
 {$if defined(VPR3_SSE2)}
-// Edges inside a single pixel (@Pixel) and edges with Abs(DX) > DY (@Flat) are done like
-// in AddEdge_Pas, the others four rows at a time. Those are at most one pixel wide per
-// row, so they touch max two pixels and change max three values:
+// Four neighbouring edges at once. The kinds of edges change all the time, especially in
+// text, and the CPU can't predict jumps that depend on them. So the edges are cut into
+// pieces, one per row, and only the counters depend on the kind of edge:
+//
+//   1. Calculate the values as if all edges were inside a single pixel (@Group).
+//   2. Put the pieces of the other edges into a list (@Lane). Always four pieces, the next
+//      edge overwrites what is too much.
+//   3. Calculate the list, four pieces at once from any edges (@Pieces).
+//   4. Add all values in the original order (@Write), otherwise the rounding would change.
+//
+// Edges with more than four rows are done alone (@Long), also if there are only a few
+// edges. Steep ones write four rows at a time directly (@Steep, @Column), flat ones with
+// Abs(DX) > DY use steps 3 and 4.
+//
+// Most pieces touch max two pixels and change max three values:
 //
 //   D      = Height in the row
 //   M      = D * average position in the first pixel
@@ -775,8 +804,7 @@ end;
 // From 0.6 to 1.2 with D = 1: M = 0.9, Q = 0.03, adds 0.13, 0.83 and 0.03.
 // Q = 0 if the edge stays in the first pixel.
 //
-// Rows below the edge have D = Q = 0. Keep them out of the map, otherwise the result
-// depends on how the bands are split.
+// Pieces with more pixels (@Wide) get the same values as in AddEdge_Pas.
 procedure AddEdges_SSE2(Buffer: PVPR3Buffer; P: PFloatPoint; Count: Integer);
 asm
 {$if defined(TARGET_x64)}
@@ -785,100 +813,246 @@ asm
   // R8D <- Count
   .PUSHNV RBX
   .PUSHNV RSI
+  .PUSHNV RDI
+  .PUSHNV R12
+  .PUSHNV R13
   .SAVENV XMM6
   .SAVENV XMM7
 
         MOV       RBX, RDX
-        MOV       ESI, R8D
+        XOR       R9D, R9D                      // R9 <- Number of pieces * 4
+        XOR       R10D, R10D                    // R10 <- Offset of the edge
+        XOR       R11D, R11D                    // R11 <- Pieces with more than one pixel * 4
+        TEST      R8D, R8D
+        JLE       @Done
+        // With only a few edges a list isn't worth it
+        XOR       EDX, EDX
+        MOV       R13D, 16                      // R13 <- Max rows * 4 in the list
+        CMP       R8D, DirectEdges
+        CMOVLE    R13D, EDX
+        CMP       R8D, 4
+        JL        @Few
 
-@Edge:
-        // XMM0 <- Start, relative to the origin
-        // XMM3 <- Its pixel
-        MOVQ      XMM0, [RBX]
+@Group:
+        // Four edges at once. First as if they were inside a single pixel, like most edges
+        // of small text.
+        XOR       EDX, EDX                      // First edge
+        LEA       RAX, [RBX + R10]
+        CMP       R8D, 4
+        JL        @Tail
+@Load:
+        MOVUPS    XMM0, [RAX]
+        MOVUPS    XMM1, [RAX + 16]
+        MOVUPS    XMM2, [RAX + 8]
+        MOVUPS    XMM3, [RAX + 24]
+@Loaded:
         SUBPS     XMM0, [RCX].TVPR3Buffer.Origin
-        CVTTPS2DQ XMM3, XMM0
-
-        MOVQ      XMM1, [RBX + 8]
         SUBPS     XMM1, [RCX].TVPR3Buffer.Origin
-        CVTTPS2DQ XMM7, XMM1
-        PCMPEQD   XMM7, XMM3
-        MOVMSKPS  EAX, XMM7
-        CMP       EAX, 15
-        JE        @Pixel
+        SUBPS     XMM2, [RCX].TVPR3Buffer.Origin
+        SUBPS     XMM3, [RCX].TVPR3Buffer.Origin
+        MOVAPS    XMM4, XMM0
+        MOVAPS    XMM5, XMM2
+        SHUFPS    XMM0, XMM1, 136               // X0
+        SHUFPS    XMM4, XMM1, 221               // Y0
+        SHUFPS    XMM2, XMM3, 136               // X1
+        SHUFPS    XMM5, XMM3, 221               // Y1
+
+        // Parts inside the band
+        MOVAPS    XMM6, XMM4
+        MOVAPS    XMM7, XMM4
+        MINPS     XMM6, XMM5
+        MAXPS     XMM7, XMM5
+        MAXPS     XMM6, [RCX].TVPR3Buffer.FirstRow // Top
+        MINPS     XMM7, [RCX].TVPR3Buffer.LastRow // Bottom
+        MOVAPS    [RCX].TVPR3Buffer.Top, XMM6
+        MOVAPS    [RCX].TVPR3Buffer.Bottom, XMM7
+        CMPLTPS   XMM6, XMM7
+        MOVMSKPS  EAX, XMM6
+        TEST      EAX, EAX
+        JZ        @SkipGroup                    // All horizontal or in another band
+
+        CVTTPS2DQ XMM1, XMM0                    // Column
+        CVTTPS2DQ XMM3, XMM2
+        PCMPEQD   XMM3, XMM1
+        CVTTPS2DQ XMM6, XMM4                    // Row
+        CVTTPS2DQ XMM7, XMM5
+        PCMPEQD   XMM7, XMM6
+        PAND      XMM3, XMM7                    // XMM3 <- inside a single pixel
+        CVTDQ2PS  XMM7, XMM1
+        SUBPS     XMM0, XMM7
+        SUBPS     XMM2, XMM7
+        ADDPS     XMM0, XMM2
+        MULPS     XMM0, [RCX].TVPR3Buffer.Half // Average position
+        MOVAPS    XMM2, XMM5
+        SUBPS     XMM2, XMM4                    // D
+        MULPS     XMM0, XMM2                    // M
+        SUBPS     XMM2, XMM0                    // D - M
+        MOVAPS    XMM7, XMM2
+        UNPCKLPS  XMM7, XMM0
+        UNPCKHPS  XMM2, XMM0
+        MOVAPS    [RCX + TVPR3Buffer.PixelValues + 0], XMM7
+        MOVAPS    [RCX + TVPR3Buffer.PixelValues + 16], XMM2
+
+        // Position of the values * 4 + 1 = one pixel
+        CVTDQ2PS  XMM6, XMM6
+        SUBPS     XMM6, [RCX].TVPR3Buffer.FirstRow
+        MULPS     XMM6, [RCX].TVPR3Buffer.BlocksPerRow
+        CVTPS2DQ  XMM6, XMM6
+        PSLLD     XMM6, BlockShift
+        PADDD     XMM6, XMM1
+        PSLLD     XMM6, 2
+        POR       XMM6, [RCX].TVPR3Buffer.IntOne
+        MOVDQA    [RCX].TVPR3Buffer.PixelPositions, XMM6
+
+        // Rows of the edges inside the band
+        MOVAPS    XMM4, [RCX].TVPR3Buffer.Top
+        MOVAPS    XMM5, [RCX].TVPR3Buffer.Bottom
+        CVTTPS2DQ XMM1, XMM5
+        CVTDQ2PS  XMM2, XMM1
+        CMPLTPS   XMM2, XMM5
+        PSUBD     XMM1, XMM2                    // Bottom, rounded up
+        CVTTPS2DQ XMM2, XMM4
+        PSUBD     XMM1, XMM2
+        CMPLTPS   XMM4, XMM5
+        PAND      XMM1, XMM4                    // 0 = horizontal or in another band
+        PSLLD     XMM1, 2
+        CVTDQ2PS  XMM2, XMM2
+        MOVAPS    [RCX].TVPR3Buffer.EdgeRows, XMM2
+        MOVDQA    [RCX].TVPR3Buffer.PieceCounts, XMM1 // * 4
+        PANDN     XMM3, XMM1
+        MOVDQA    [RCX].TVPR3Buffer.OtherCounts, XMM3 // * 4, without those inside a single pixel
+
+@Lane:
+        // Always store the values and four pieces, the next edge overwrites what is too
+        // much. No other jumps, so it doesn't matter how the edges are mixed.
+        MOV       EAX, DWORD PTR [RCX + RDX + TVPR3Buffer.OtherCounts]
+        CMP       EAX, R13D
+        JG        @Long
+        MOVQ      XMM0, [RCX + RDX * 2 + TVPR3Buffer.PixelValues]
+        MOVAPS    [RCX + R9 * 4 + TVPR3Buffer.Values4], XMM0
+        MOVSS     XMM1, DWORD PTR [RCX + RDX + TVPR3Buffer.PixelPositions]
+        MOVSS     DWORD PTR [RCX + R9 + TVPR3Buffer.Positions], XMM1
+        MOVSS     XMM1, DWORD PTR [RCX + RDX + TVPR3Buffer.EdgeRows]
+        SHUFPS    XMM1, XMM1, 0
+        ADDPS     XMM1, [RCX].TVPR3Buffer.Ramp
+        MOVUPS    [RCX + R11 + TVPR3Buffer.PieceRows], XMM1
+        MOVD      XMM2, R10D
+        PSHUFD    XMM2, XMM2, 0
+        MOVDQU    [RCX + R11 + TVPR3Buffer.PieceEdges], XMM2
+        MOVD      XMM3, R9D
+        PSHUFD    XMM3, XMM3, 0
+        PADDD     XMM3, [RCX].TVPR3Buffer.SlotRamp
+        MOVDQU    [RCX + R11 + TVPR3Buffer.PieceSlots], XMM3
+        ADD       R11D, EAX
+        ADD       R9D, DWORD PTR [RCX + RDX + TVPR3Buffer.PieceCounts]
+@NextLane:
+        ADD       R10D, 8
+        ADD       EDX, 4
+        DEC       R8D
+        JZ        @Calculate
+        CMP       EDX, 16
+        JB        @Lane
+        CMP       R9D, MaxPieces * 4
+        JB        @Group
+
+@Calculate:
+        MOV       [RCX].TVPR3Buffer.Lane, EDX
+        TEST      R9D, R9D
+        JZ        @Next
+        MOV       [RCX].TVPR3Buffer.Long, 0
+        TEST      R11D, R11D
+        JZ        @Write
+        // Fill the last group, the results are not used
+        MOVSS     XMM0, DWORD PTR [RCX + R11 + TVPR3Buffer.PieceRows - 4]
+        MOVSS     XMM1, DWORD PTR [RCX + R11 + TVPR3Buffer.PieceEdges - 4]
+        SHUFPS    XMM0, XMM0, 0
+        SHUFPS    XMM1, XMM1, 0
+        MOVUPS    [RCX + R11 + TVPR3Buffer.PieceRows], XMM0
+        MOVUPS    [RCX + R11 + TVPR3Buffer.PieceEdges], XMM1
+        MOVAPS    XMM2, [RCX].TVPR3Buffer.UnusedSlots
+        MOVUPS    [RCX + R11 + TVPR3Buffer.PieceSlots], XMM2
+        XOR       R12D, R12D
+        JMP       @Pieces
 
 @Long:
-        // Sort by Y
-        MOVAPS    XMM2, XMM1
-        MOVAPS    XMM3, XMM0
-        SHUFPS    XMM2, XMM2, $55
-        SHUFPS    XMM3, XMM3, $55
-        CMPLTPS   XMM2, XMM3
-        MOVAPS    XMM3, XMM0
-        XORPS     XMM3, XMM1
-        ANDPS     XMM3, XMM2
-        XORPS     XMM0, XMM3                    // XMM0 <- [. . Y0 X0]
-        XORPS     XMM1, XMM3                    // XMM1 <- [. . Y1 X1]
-        PSLLD     XMM2, 31
-        ORPS      XMM2, [RCX].TVPR3Buffer.One   // XMM2 <- Sign
-
-        MOVAPS    XMM5, XMM0
-        MOVAPS    XMM6, XMM1
-        SHUFPS    XMM5, XMM5, $55               // Y0
-        SHUFPS    XMM6, XMM6, $55               // Y1
-        MOVAPS    XMM4, XMM6
-        SUBPS     XMM4, XMM5                    // DY
-        MOVSS     [RCX].TVPR3Buffer.MaxX, XMM1    // For @Flat
-        SUBPS     XMM1, XMM0                    // XMM1 <- [. . DY DX]
-
-        // Horizontal or in another band
-        UCOMISS   XMM5, XMM6
-        JAE       @NextEdge
-        UCOMISS   XMM6, DWORD PTR [RCX].TVPR3Buffer.FirstRow
-        JBE       @NextEdge
-        UCOMISS   XMM5, DWORD PTR [RCX].TVPR3Buffer.LastRow
-        JAE       @NextEdge
-
-        // Abs(DX) > DY?
-        MOVAPS    XMM3, XMM1
-        ANDPS     XMM3, [RCX].TVPR3Buffer.AbsMask
-        UCOMISS   XMM3, XMM4
-        JA        @Flat
-
-        MOVAPS    [RCX].TVPR3Buffer.Sign, XMM2
-        SHUFPS    XMM0, XMM0, 0
-        MOVAPS    [RCX].TVPR3Buffer.X0, XMM0
-        MOVAPS    [RCX].TVPR3Buffer.Y0, XMM5
-
-        DIVSS     XMM1, XMM4                    // K = DX / DY
-        MAXSS     XMM3, DWORD PTR [RCX].TVPR3Buffer.Tiny
-        DIVSS     XMM4, XMM3                    // DY / Abs(DX)
-        SHUFPS    XMM1, XMM1, 0
-        SHUFPS    XMM4, XMM4, 0
-        MULPS     XMM4, [RCX].TVPR3Buffer.Half
-        MULPS     XMM4, XMM2
-        MOVAPS    [RCX].TVPR3Buffer.K, XMM1
-        MOVAPS    [RCX].TVPR3Buffer.InvK, XMM4
-
-        MINPS     XMM6, [RCX].TVPR3Buffer.LastRow
-        MOVAPS    [RCX].TVPR3Buffer.Y1, XMM6
-
-        // First row
-        CVTTSS2SI EAX, XMM5
-        CMP       EAX, [RCX].TVPR3Buffer.IntFirstRow
-        CMOVL     EAX, [RCX].TVPR3Buffer.IntFirstRow
-        CVTSI2SS  XMM7, EAX
+        // More than four rows or only a few edges, this edge alone. First the edges before it.
+        TEST      R9D, R9D
+        JNZ       @Calculate
+        MOV       [RCX].TVPR3Buffer.Lane, EDX
+        MOVUPS    XMM4, [RBX + R10]
+        SUBPS     XMM4, [RCX].TVPR3Buffer.Origin // XMM4 <- [Y1 X1 Y0 X0]
+        MOVSS     XMM7, DWORD PTR [RCX + RDX + TVPR3Buffer.EdgeRows]
         SHUFPS    XMM7, XMM7, 0
-        ADDPS     XMM7, [RCX].TVPR3Buffer.Ramp
-        MOVSXD    RAX, EAX
-        MOV       R10, [RCX].TVPR3Buffer.Stride
-        MOV       R8, RAX
-        IMUL      R8, R10
-        ADD       R8, [RCX].TVPR3Buffer.Values
-        MOV       R9, RAX
-        IMUL      R9, [RCX].TVPR3Buffer.MapStride
-        ADD       R9, [RCX].TVPR3Buffer.Map
+        ADDPS     XMM7, [RCX].TVPR3Buffer.Ramp // XMM7 <- Rows
+        PSHUFD    XMM5, XMM4, 78                // XMM5 <- [Y0 X0 Y1 X1]
+        MOVAPS    XMM6, XMM5
+        SUBPS     XMM6, XMM4                    // XMM6 <- [. . DY DX]
+        MOVAPS    XMM0, XMM6
+        ANDPS     XMM0, [RCX].TVPR3Buffer.AbsMask
+        MOVAPS    XMM1, XMM0
+        SHUFPS    XMM1, XMM1, $55
+        UCOMISS   XMM0, XMM1
+        JA        @LongFlat                     // Abs(DX) > DY
 
-@Loop:
+        // Does it stay inside one column of pixels? Leave some room for rounding errors, but
+        // not if it's vertical.
+        MOVAPS    XMM2, XMM4
+        MOVAPS    XMM3, XMM4
+        MINSS     XMM2, XMM5
+        MAXSS     XMM3, XMM5
+        CMPNEQSS  XMM5, XMM4
+        ANDPS     XMM5, [RCX].TVPR3Buffer.Margin
+        SUBSS     XMM2, XMM5
+        ADDSS     XMM3, XMM5
+        CVTTSS2SI R11D, XMM2
+        CVTTSS2SI EDX, XMM3
+        SUB       R11D, EDX                     // 0 = one column, EDX
+
+        // K = DX / DY. Sort by Y, no change for K.
+        MOVAPS    XMM2, XMM6
+        SHUFPS    XMM2, XMM2, $55
+        MOVAPS    XMM3, XMM2
+        PSRAD     XMM3, 31                      // XMM3 <- Y1 < Y0
+        DIVSS     XMM6, XMM2
+        SHUFPS    XMM6, XMM6, 0
+        MOVAPS    [RCX].TVPR3Buffer.K, XMM6
+        PSHUFD    XMM5, XMM4, 78
+        MOVAPS    XMM2, XMM5
+        MAXPS     XMM2, XMM4
+        SHUFPS    XMM2, XMM2, $55
+        MINPS     XMM2, [RCX].TVPR3Buffer.LastRow
+        MOVAPS    [RCX].TVPR3Buffer.Y1, XMM2
+        XORPS     XMM5, XMM4
+        ANDPS     XMM5, XMM3
+        XORPS     XMM4, XMM5
+        MOVAPS    XMM5, XMM4
+        SHUFPS    XMM4, XMM4, 0
+        SHUFPS    XMM5, XMM5, $55
+        MOVAPS    [RCX].TVPR3Buffer.X0, XMM4
+        MOVAPS    [RCX].TVPR3Buffer.Y0, XMM5
+        PSLLD     XMM3, 31
+        ORPS      XMM3, [RCX].TVPR3Buffer.One
+        MOVAPS    [RCX].TVPR3Buffer.Sign, XMM3
+        CVTTSS2SI EAX, XMM7
+        MOVSXD    RAX, EAX
+        MOV       R12, [RCX].TVPR3Buffer.Stride
+        MOV       RSI, RAX
+        IMUL      RSI, R12
+        ADD       RSI, [RCX].TVPR3Buffer.Values
+        MOV       RDI, RAX
+        IMUL      RDI, [RCX].TVPR3Buffer.MapStride
+        ADD       RDI, [RCX].TVPR3Buffer.Map
+        TEST      R11D, R11D
+        JZ        @Column
+        // DY / Abs(DX)
+        MAXSS     XMM0, DWORD PTR [RCX].TVPR3Buffer.Tiny
+        DIVSS     XMM1, XMM0
+        SHUFPS    XMM1, XMM1, 0
+        MULPS     XMM1, [RCX].TVPR3Buffer.Half
+        MULPS     XMM1, XMM3
+        MOVAPS    [RCX].TVPR3Buffer.InvK, XMM1
+
+@Steep:
         MOVAPS    XMM0, XMM7
         MOVAPS    XMM1, XMM7
         ADDPS     XMM1, [RCX].TVPR3Buffer.One
@@ -892,7 +1066,7 @@ asm
         CMPNEQPS  XMM6, XMM4                    // D <> 0
         PACKSSDW  XMM6, XMM6
         PACKSSWB  XMM6, XMM6
-        MOVD      R11D, XMM6                     // One byte per row
+        MOVD      R11D, XMM6                    // One byte per row
         MULPS     XMM2, [RCX].TVPR3Buffer.Sign  // D
         SUBPS     XMM0, [RCX].TVPR3Buffer.Y0
         SUBPS     XMM1, [RCX].TVPR3Buffer.Y0
@@ -935,291 +1109,506 @@ asm
         MOVHLPS   XMM1, XMM2                    // Row 3
 
         MOV       EAX, DWORD PTR [RCX + TVPR3Buffer.Column + 0]
-        MOVUPS    XMM2, [R8 + RAX * 4]
+        MOVUPS    XMM2, [RSI + RAX * 4]
         ADDPS     XMM2, XMM0
-        MOVUPS    [R8 + RAX * 4], XMM2
+        MOVUPS    [RSI + RAX * 4], XMM2
         LEA       EDX, [EAX + 2]
         SHR       EAX, BlockShift
         SHR       EDX, BlockShift
-        OR        BYTE PTR [R9 + RAX], R11B
-        OR        BYTE PTR [R9 + RDX], R11B
+        OR        BYTE PTR [RDI + RAX], R11B
+        OR        BYTE PTR [RDI + RDX], R11B
         SHR       R11D, 8
-        ADD       R8, R10
-        ADD       R9, [RCX].TVPR3Buffer.MapStride
+        ADD       RSI, R12
+        ADD       RDI, [RCX].TVPR3Buffer.MapStride
 
         MOV       EAX, DWORD PTR [RCX + TVPR3Buffer.Column + 4]
-        MOVUPS    XMM2, [R8 + RAX * 4]
+        MOVUPS    XMM2, [RSI + RAX * 4]
         ADDPS     XMM2, XMM5
-        MOVUPS    [R8 + RAX * 4], XMM2
+        MOVUPS    [RSI + RAX * 4], XMM2
         LEA       EDX, [EAX + 2]
         SHR       EAX, BlockShift
         SHR       EDX, BlockShift
-        OR        BYTE PTR [R9 + RAX], R11B
-        OR        BYTE PTR [R9 + RDX], R11B
+        OR        BYTE PTR [RDI + RAX], R11B
+        OR        BYTE PTR [RDI + RDX], R11B
         SHR       R11D, 8
-        JZ        @NextEdge                     // The edge ends here
-        ADD       R8, R10
-        ADD       R9, [RCX].TVPR3Buffer.MapStride
+        JZ        @LongDone                     // The edge ends here
+        ADD       RSI, R12
+        ADD       RDI, [RCX].TVPR3Buffer.MapStride
 
         MOV       EAX, DWORD PTR [RCX + TVPR3Buffer.Column + 8]
-        MOVUPS    XMM2, [R8 + RAX * 4]
+        MOVUPS    XMM2, [RSI + RAX * 4]
         ADDPS     XMM2, XMM3
-        MOVUPS    [R8 + RAX * 4], XMM2
+        MOVUPS    [RSI + RAX * 4], XMM2
         LEA       EDX, [EAX + 2]
         SHR       EAX, BlockShift
         SHR       EDX, BlockShift
-        OR        BYTE PTR [R9 + RAX], R11B
-        OR        BYTE PTR [R9 + RDX], R11B
+        OR        BYTE PTR [RDI + RAX], R11B
+        OR        BYTE PTR [RDI + RDX], R11B
         SHR       R11D, 8
-        ADD       R8, R10
-        ADD       R9, [RCX].TVPR3Buffer.MapStride
+        ADD       RSI, R12
+        ADD       RDI, [RCX].TVPR3Buffer.MapStride
 
         MOV       EAX, DWORD PTR [RCX + TVPR3Buffer.Column + 12]
-        MOVUPS    XMM2, [R8 + RAX * 4]
+        MOVUPS    XMM2, [RSI + RAX * 4]
         ADDPS     XMM2, XMM1
-        MOVUPS    [R8 + RAX * 4], XMM2
+        MOVUPS    [RSI + RAX * 4], XMM2
         LEA       EDX, [EAX + 2]
         SHR       EAX, BlockShift
         SHR       EDX, BlockShift
-        OR        BYTE PTR [R9 + RAX], R11B
-        OR        BYTE PTR [R9 + RDX], R11B
+        OR        BYTE PTR [RDI + RAX], R11B
+        OR        BYTE PTR [RDI + RDX], R11B
         SHR       R11D, 8
-        ADD       R8, R10
-        ADD       R9, [RCX].TVPR3Buffer.MapStride
+        ADD       RSI, R12
+        ADD       RDI, [RCX].TVPR3Buffer.MapStride
 
         ADDPS     XMM7, [RCX].TVPR3Buffer.Four
         UCOMISS   XMM7, DWORD PTR [RCX].TVPR3Buffer.Y1
-        JB        @Loop
+        JB        @Steep
+        JMP       @LongDone
 
-        JMP       @NextEdge
-
-@Pixel:
-        // Inside a single pixel, like most edges of small text. No need to sort.
-        // XMM3 <- [. . Row Column]
-        MOVAPS    XMM2, XMM0
-        UNPCKLPS  XMM2, XMM1                    // [Y1 Y0 X1 X0]
-        MOVHLPS   XMM2, XMM2
-        MOVAPS    XMM4, XMM2
-        SHUFPS    XMM4, XMM4, $55
-        UCOMISS   XMM2, XMM4
-        JE        @NextEdge                     // Horizontal
-        PSHUFD    XMM2, XMM3, $55
-        MOVD      EDX, XMM2
-        MOV       EAX, EDX
-        SUB       EAX, [RCX].TVPR3Buffer.IntFirstRow
-        CMP       EAX, [RCX].TVPR3Buffer.RowCount
-        JAE       @NextEdge                     // In another band
-
-        MOVD      EAX, XMM3
-        MOV       R8, [RCX].TVPR3Buffer.Stride
-        IMUL      R8, RDX
-        ADD       R8, [RCX].TVPR3Buffer.Values
-        LEA       R8, [R8 + RAX * 4]
-        IMUL      RDX, [RCX].TVPR3Buffer.MapStride
-        ADD       RDX, [RCX].TVPR3Buffer.Map
-        LEA       R9D, [EAX + 1]
+@Column:
+        // There's no second pixel. EDX = Column, XMM6 = Column
+        CVTSI2SS  XMM6, EDX
+        SHUFPS    XMM6, XMM6, 0
+        LEA       RSI, [RSI + RDX * 4]
+        MOV       EAX, [RCX].TVPR3Buffer.Lane
+        MOV       R11D, DWORD PTR [RCX + RAX + TVPR3Buffer.PieceCounts]
+        LEA       EAX, [EDX + 2]
         SHR       EAX, BlockShift
-        SHR       R9D, BlockShift
-        MOV       BYTE PTR [RDX + RAX], 1
-        MOV       BYTE PTR [RDX + R9], 1
-        CVTDQ2PS  XMM5, XMM3
-
-@PixelLoop:
+        SHR       EDX, BlockShift
+@MarkColumn:
+        MOV       BYTE PTR [RDI + RDX], 1
+        MOV       BYTE PTR [RDI + RAX], 1
+        ADD       RDI, [RCX].TVPR3Buffer.MapStride
+        SUB       R11D, 4
+        JNZ       @MarkColumn
+        MOV       RAX, [RCX].TVPR3Buffer.Stride
+@ColumnLoop:
+        MOVAPS    XMM0, XMM7
+        MOVAPS    XMM1, XMM7
+        ADDPS     XMM1, [RCX].TVPR3Buffer.One
+        MAXPS     XMM0, [RCX].TVPR3Buffer.Y0
+        MINPS     XMM0, [RCX].TVPR3Buffer.Y1   // Ya
+        MINPS     XMM1, [RCX].TVPR3Buffer.Y1   // Yb
         MOVAPS    XMM2, XMM1
         SUBPS     XMM2, XMM0
-        SHUFPS    XMM2, XMM2, $55               // D
-        MOVAPS    XMM4, XMM1
-        SUBSS     XMM0, XMM5
-        SUBSS     XMM4, XMM5
-        ADDSS     XMM0, XMM4
-        MULSS     XMM0, DWORD PTR [RCX].TVPR3Buffer.Half // Average position
-        MULSS     XMM0, XMM2                    // M
-        SUBSS     XMM2, XMM0                    // D - M
-        ADDSS     XMM2, DWORD PTR [R8]
-        MOVSS     DWORD PTR [R8], XMM2
-        ADDSS     XMM0, DWORD PTR [R8 + 4]
-        MOVSS     DWORD PTR [R8 + 4], XMM0
+        MULPS     XMM2, [RCX].TVPR3Buffer.Sign // D, 0 below the edge
+        SUBPS     XMM0, [RCX].TVPR3Buffer.Y0
+        SUBPS     XMM1, [RCX].TVPR3Buffer.Y0
+        MULPS     XMM0, [RCX].TVPR3Buffer.K
+        MULPS     XMM1, [RCX].TVPR3Buffer.K
+        ADDPS     XMM0, [RCX].TVPR3Buffer.X0   // Xa
+        ADDPS     XMM1, [RCX].TVPR3Buffer.X0   // Xb
+        ADDPS     XMM0, XMM1
+        MULPS     XMM0, [RCX].TVPR3Buffer.Half
+        SUBPS     XMM0, XMM6                    // Average position
+        MULPS     XMM0, XMM2                    // M
+        SUBPS     XMM2, XMM0                    // D - M
+        MOVAPS    XMM1, XMM2
+        UNPCKLPS  XMM1, XMM0                    // Row 0 and 1
+        UNPCKHPS  XMM2, XMM0                    // Row 2 and 3
+        MOVQ      XMM0, [RSI]
+        MOVHPS    XMM0, [RSI + RAX]
+        ADDPS     XMM0, XMM1
+        MOVLPS    [RSI], XMM0
+        MOVHPS    [RSI + RAX], XMM0
+        LEA       RSI, [RSI + RAX * 2]
+        MOVQ      XMM0, [RSI]
+        MOVHPS    XMM0, [RSI + RAX]
+        ADDPS     XMM0, XMM2
+        MOVLPS    [RSI], XMM0
+        MOVHPS    [RSI + RAX], XMM0
+        LEA       RSI, [RSI + RAX * 2]
+        ADDPS     XMM7, [RCX].TVPR3Buffer.Four
+        UCOMISS   XMM7, DWORD PTR [RCX].TVPR3Buffer.Y1
+        JB        @ColumnLoop
 
-        // The next one is often in the same pixel
-        MOVAPS    XMM0, XMM1
-        ADD       RBX, 8
-        DEC       ESI
-        JZ        @Done
-        MOVQ      XMM1, [RBX + 8]
+@LongDone:
+        XOR       R9D, R9D
+        XOR       R11D, R11D
+        MOV       EDX, [RCX].TVPR3Buffer.Lane
+        JMP       @NextLane
+
+@LongFlat:
+        MOV       [RCX].TVPR3Buffer.Long, EAX
+        MOV       R9D, 16
+        CMP       R9D, EAX
+        CMOVG     R9D, EAX
+        XOR       R12D, R12D
+        MOVAPS    [RCX + TVPR3Buffer.PieceRows], XMM7
+        MOVAPS    XMM1, [RCX].TVPR3Buffer.SlotRamp
+        MOVAPS    [RCX + TVPR3Buffer.PieceSlots], XMM1
+        MOVAPS    XMM0, XMM4
+        MOVAPS    XMM2, XMM4
+        MOVAPS    XMM5, XMM4
+        SHUFPS    XMM0, XMM0, 0
+        SHUFPS    XMM2, XMM2, $55
+        SHUFPS    XMM5, XMM5, $FF
+        SHUFPS    XMM4, XMM4, $AA
+        JMP       @Sort
+
+@Pieces:
+        MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.PieceEdges]
+        MOVUPS    XMM0, [RBX + RAX]
+        MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.PieceEdges + 4]
+        MOVUPS    XMM1, [RBX + RAX]
+        MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.PieceEdges + 8]
+        MOVUPS    XMM2, [RBX + RAX]
+        MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.PieceEdges + 12]
+        MOVUPS    XMM3, [RBX + RAX]
+        SUBPS     XMM0, [RCX].TVPR3Buffer.Origin
         SUBPS     XMM1, [RCX].TVPR3Buffer.Origin
-        CVTTPS2DQ XMM7, XMM1
-        PCMPEQD   XMM7, XMM3
-        MOVMSKPS  EAX, XMM7
-        CMP       EAX, 15
-        JE        @PixelLoop
-        JMP       @Long
-
-@Flat:
-        // Abs(DX) > DY, one row at a time. XMM3 = Abs(DX), MaxX = X1
-        MOVSS     DWORD PTR [RCX].TVPR3Buffer.X0, XMM0
-        MOVSS     DWORD PTR [RCX].TVPR3Buffer.Y0, XMM5
-        MOVSS     DWORD PTR [RCX].TVPR3Buffer.Sign, XMM2
-        MOVAPS    XMM7, XMM0
-        MINSS     XMM7, [RCX].TVPR3Buffer.MaxX
-        MAXSS     XMM0, [RCX].TVPR3Buffer.MaxX
-        MOVSS     [RCX].TVPR3Buffer.MinX, XMM7
-        MOVSS     [RCX].TVPR3Buffer.MaxX, XMM0
-
-        // K = DX / DY, Slope = Sign * DY / Abs(DX)
-        DIVSS     XMM1, XMM4
-        MOVSS     DWORD PTR [RCX].TVPR3Buffer.K, XMM1
-        MULSS     XMM4, XMM2
-        DIVSS     XMM4, XMM3
-        MOVSS     [RCX].TVPR3Buffer.Slope, XMM4
-        MULSS     XMM4, DWORD PTR [RCX].TVPR3Buffer.Half
-        MOVSS     [RCX].TVPR3Buffer.HalfSlope, XMM4
-
-        MINSS     XMM6, DWORD PTR [RCX].TVPR3Buffer.LastRow
-        MOVSS     DWORD PTR [RCX].TVPR3Buffer.Y1, XMM6
-
-        // First row
-        CVTTSS2SI EAX, XMM5
-        CMP       EAX, [RCX].TVPR3Buffer.IntFirstRow
-        CMOVL     EAX, [RCX].TVPR3Buffer.IntFirstRow
-        MOVSXD    RAX, EAX
-        MOV       R8, RAX
-        IMUL      R8, [RCX].TVPR3Buffer.Stride
-        ADD       R8, [RCX].TVPR3Buffer.Values
-        MOV       R9, RAX
-        IMUL      R9, [RCX].TVPR3Buffer.MapStride
-        ADD       R9, [RCX].TVPR3Buffer.Map
-        CVTSI2SS  XMM7, EAX
-        ADDSS     XMM7, DWORD PTR [RCX].TVPR3Buffer.One     // XMM7 <- Row + 1
-
-        // Start of the edge or the band
-        MOVAPS    XMM0, XMM5
-        MAXSS     XMM0, DWORD PTR [RCX].TVPR3Buffer.FirstRow // XMM0 <- Ya
+        SUBPS     XMM2, [RCX].TVPR3Buffer.Origin
+        SUBPS     XMM3, [RCX].TVPR3Buffer.Origin
+        MOVAPS    XMM4, XMM0
+        UNPCKLPS  XMM0, XMM1
+        UNPCKHPS  XMM4, XMM1
+        MOVAPS    XMM5, XMM2
+        UNPCKLPS  XMM2, XMM3
+        UNPCKHPS  XMM5, XMM3
         MOVAPS    XMM1, XMM0
-        SUBSS     XMM1, XMM5
-        MULSS     XMM1, DWORD PTR [RCX].TVPR3Buffer.K
-        ADDSS     XMM1, DWORD PTR [RCX].TVPR3Buffer.X0
-        MINSS     XMM1, [RCX].TVPR3Buffer.MaxX
-        MAXSS     XMM1, [RCX].TVPR3Buffer.MinX              // XMM1 <- Xa
+        MOVLHPS   XMM0, XMM2                    // X0
+        MOVHLPS   XMM2, XMM1                    // Y0
+        MOVAPS    XMM3, XMM4
+        MOVLHPS   XMM4, XMM5                    // X1
+        MOVHLPS   XMM5, XMM3                    // Y1
 
-@FlatLoop:
-        // End of the edge in this row
+@Sort:
+        // Sort by Y
+        MOVAPS    XMM3, XMM5
+        CMPLTPS   XMM3, XMM2
+        MOVAPS    XMM1, XMM2
+        MINPS     XMM2, XMM5
+        MAXPS     XMM5, XMM1
+        MOVAPS    XMM1, XMM0
+        XORPS     XMM1, XMM4
+        ANDPS     XMM1, XMM3
+        XORPS     XMM0, XMM1
+        XORPS     XMM4, XMM1
+        MOVAPS    [RCX].TVPR3Buffer.X0, XMM0
+        MOVAPS    [RCX].TVPR3Buffer.Y0, XMM2
+        MOVAPS    [RCX].TVPR3Buffer.Y1, XMM5
+        PSLLD     XMM3, 31
+        ORPS      XMM3, [RCX].TVPR3Buffer.One
+        MOVAPS    [RCX].TVPR3Buffer.Sign, XMM3
+
+        // K = DX / DY
+        MOVAPS    XMM6, XMM5
+        SUBPS     XMM6, XMM2                    // DY
+        MOVAPS    XMM7, XMM4
+        SUBPS     XMM7, XMM0
         MOVAPS    XMM2, XMM7
-        MINSS     XMM2, DWORD PTR [RCX].TVPR3Buffer.Y1      // Yb
+        ANDPS     XMM2, [RCX].TVPR3Buffer.AbsMask // Abs(DX)
+        MOVAPS    XMM5, XMM6
+        MAXPS     XMM5, [RCX].TVPR3Buffer.MinDY
+        DIVPS     XMM7, XMM5
+        MOVAPS    [RCX].TVPR3Buffer.K, XMM7
+
+        // Almost horizontal edges can have large rounding errors, keep them between X0
+        // and X1. No limits if Abs(DX) <= DY.
+        MOVAPS    XMM5, XMM6
+        CMPLTPS   XMM5, XMM2
+        MOVAPS    [RCX].TVPR3Buffer.Flat, XMM5
+        ANDNPS    XMM5, [RCX].TVPR3Buffer.Huge
+        MOVAPS    XMM7, XMM0
+        MINPS     XMM7, XMM4
+        SUBPS     XMM7, XMM5
+        MOVAPS    [RCX].TVPR3Buffer.MinX, XMM7
+        MAXPS     XMM4, XMM0
+        ADDPS     XMM4, XMM5
+        MOVAPS    [RCX].TVPR3Buffer.MaxX, XMM4
+
+        // Slope = Sign * DY / Abs(DX)
+        MAXPS     XMM2, [RCX].TVPR3Buffer.Tiny
+        DIVPS     XMM6, XMM2
+        MULPS     XMM6, XMM3
+        MOVAPS    [RCX].TVPR3Buffer.Slope, XMM6
+        MULPS     XMM6, [RCX].TVPR3Buffer.Half
+        MOVAPS    [RCX].TVPR3Buffer.HalfSlope, XMM6
+        MOVAPS    XMM7, [RCX + R12 + TVPR3Buffer.PieceRows]
+
+@Rows:
+        MOVAPS    XMM0, XMM7
+        MOVAPS    XMM1, XMM7
+        ADDPS     XMM1, [RCX].TVPR3Buffer.One
+        MAXPS     XMM0, [RCX].TVPR3Buffer.Y0   // Ya
+        MINPS     XMM1, [RCX].TVPR3Buffer.Y1   // Yb
+        MOVAPS    XMM2, XMM1
+        SUBPS     XMM2, XMM0
+        MULPS     XMM2, [RCX].TVPR3Buffer.Sign
+        MOVAPS    [RCX].TVPR3Buffer.D, XMM2    // D
+        SUBPS     XMM0, [RCX].TVPR3Buffer.Y0
+        SUBPS     XMM1, [RCX].TVPR3Buffer.Y0
+        MULPS     XMM0, [RCX].TVPR3Buffer.K
+        MULPS     XMM1, [RCX].TVPR3Buffer.K
+        ADDPS     XMM0, [RCX].TVPR3Buffer.X0
+        ADDPS     XMM1, [RCX].TVPR3Buffer.X0
+        MINPS     XMM0, [RCX].TVPR3Buffer.MaxX
+        MINPS     XMM1, [RCX].TVPR3Buffer.MaxX
+        MAXPS     XMM0, [RCX].TVPR3Buffer.MinX // Xa
+        MAXPS     XMM1, [RCX].TVPR3Buffer.MinX // Xb
+        MOVAPS    XMM3, XMM0
+        MINPS     XMM0, XMM1
+        MAXPS     XMM1, XMM3
+        MOVAPS    [RCX].TVPR3Buffer.Xl, XMM0
+        MOVAPS    [RCX].TVPR3Buffer.Xr, XMM1
+        CVTTPS2DQ XMM3, XMM0                    // Column
+
+        // Position of the values * 4 + 2 = two pixels
+        SUBPS     XMM7, [RCX].TVPR3Buffer.FirstRow
+        MULPS     XMM7, [RCX].TVPR3Buffer.BlocksPerRow
+        CVTPS2DQ  XMM7, XMM7
+        PSLLD     XMM7, BlockShift
+        PADDD     XMM7, XMM3
+        PSLLD     XMM7, 2
+        POR       XMM7, [RCX].TVPR3Buffer.Two
+        CVTDQ2PS  XMM3, XMM3
+
+        // Average position. If Abs(DX) > DY subtract the column first, more accurate.
+        MOVAPS    XMM5, XMM3
+        ANDPS     XMM5, [RCX].TVPR3Buffer.Flat
+        SUBPS     XMM0, XMM5
+        MOVAPS    XMM6, XMM1
+        SUBPS     XMM6, XMM5
+        ADDPS     XMM0, XMM6
+        MULPS     XMM0, [RCX].TVPR3Buffer.Half
+        SUBPS     XMM5, XMM3
+        ADDPS     XMM0, XMM5
+        MULPS     XMM0, XMM2                    // M
+        SUBPS     XMM1, XMM3
+        SUBPS     XMM1, [RCX].TVPR3Buffer.One
+        XORPS     XMM4, XMM4
+        MAXPS     XMM1, XMM4                    // Width inside the second pixel
+        MOVAPS    XMM5, [RCX].TVPR3Buffer.One
+        CMPLEPS   XMM5, XMM1
+        ANDPS     XMM5, [RCX].TVPR3Buffer.Flat
+        MOVMSKPS  EAX, XMM5
+        MULPS     XMM1, XMM1
+        MULPS     XMM1, [RCX].TVPR3Buffer.HalfSlope // Q
+        SUBPS     XMM2, XMM0
+        ADDPS     XMM2, XMM1                    // D - M + Q
+        SUBPS     XMM0, XMM1
+        SUBPS     XMM0, XMM1                    // M - 2 * Q
+        TEST      EAX, EAX
+        JNZ       @Wide
+
+@Transpose:
+        MOVDQA    [RCX].TVPR3Buffer.Index, XMM7
         MOVAPS    XMM3, XMM2
-        SUBSS     XMM3, DWORD PTR [RCX].TVPR3Buffer.Y0
-        MULSS     XMM3, DWORD PTR [RCX].TVPR3Buffer.K
-        ADDSS     XMM3, DWORD PTR [RCX].TVPR3Buffer.X0
-        MINSS     XMM3, [RCX].TVPR3Buffer.MaxX
-        MAXSS     XMM3, [RCX].TVPR3Buffer.MinX              // Xb
-        MOVAPS    XMM4, XMM2
-        SUBSS     XMM4, XMM0
-        MULSS     XMM4, DWORD PTR [RCX].TVPR3Buffer.Sign    // D
-        MOVAPS    XMM0, XMM2                    // Next Ya
-
+        UNPCKLPS  XMM3, XMM0
+        UNPCKHPS  XMM2, XMM0
         MOVAPS    XMM5, XMM1
-        MINSS     XMM5, XMM3                    // Xl
-        MAXSS     XMM1, XMM3                    // Xr
-        CVTTSS2SI EAX, XMM5                    // Column
-        CVTTSS2SI EDX, XMM1                    // LastColumn
+        UNPCKLPS  XMM5, XMM4
+        UNPCKHPS  XMM1, XMM4
+        MOVAPS    XMM0, XMM3
+        MOVLHPS   XMM0, XMM5                    // Piece 0
+        MOVHLPS   XMM5, XMM3                    // Piece 1
+        MOVAPS    XMM3, XMM2
+        MOVLHPS   XMM3, XMM1                    // Piece 2
+        MOVHLPS   XMM1, XMM2                    // Piece 3
+        MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.PieceSlots + 0]
+        MOV       EDX, DWORD PTR [RCX + TVPR3Buffer.Index + 0]
+        MOVAPS    [RCX + RAX * 4 + TVPR3Buffer.Values4], XMM0
+        MOV       DWORD PTR [RCX + RAX + TVPR3Buffer.Positions], EDX
+        MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.PieceSlots + 4]
+        MOV       EDX, DWORD PTR [RCX + TVPR3Buffer.Index + 4]
+        MOVAPS    [RCX + RAX * 4 + TVPR3Buffer.Values4], XMM5
+        MOV       DWORD PTR [RCX + RAX + TVPR3Buffer.Positions], EDX
+        MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.PieceSlots + 8]
+        MOV       EDX, DWORD PTR [RCX + TVPR3Buffer.Index + 8]
+        MOVAPS    [RCX + RAX * 4 + TVPR3Buffer.Values4], XMM3
+        MOV       DWORD PTR [RCX + RAX + TVPR3Buffer.Positions], EDX
+        MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.PieceSlots + 12]
+        MOV       EDX, DWORD PTR [RCX + TVPR3Buffer.Index + 12]
+        MOVAPS    [RCX + RAX * 4 + TVPR3Buffer.Values4], XMM1
+        MOV       DWORD PTR [RCX + RAX + TVPR3Buffer.Positions], EDX
+        ADD       R12D, 16
+        CMP       R12D, R11D
+        JB        @Pieces
 
-        LEA       R10D, [EAX + 1]
-        CMP       EDX, R10D
-        JG        @Wide
-
-        // One or two pixels, same as in @Loop
-        CVTSI2SS  XMM6, EAX
-        SUBSS     XMM5, XMM6
-        SUBSS     XMM1, XMM6
-        ADDSS     XMM5, XMM1
-        MULSS     XMM5, DWORD PTR [RCX].TVPR3Buffer.Half
-        MULSS     XMM5, XMM4                    // M
-        XORPS     XMM6, XMM6
-        SUBSS     XMM1, DWORD PTR [RCX].TVPR3Buffer.One
-        MAXSS     XMM1, XMM6
-        MULSS     XMM1, XMM1
-        MULSS     XMM1, [RCX].TVPR3Buffer.HalfSlope         // Q
-        SUBSS     XMM4, XMM5
-        ADDSS     XMM4, XMM1                    // D - M + Q
-        SUBSS     XMM5, XMM1
-        SUBSS     XMM5, XMM1                    // M - 2 * Q
-        ADDSS     XMM4, DWORD PTR [R8 + RAX * 4]
-        ADDSS     XMM5, DWORD PTR [R8 + RAX * 4 + 4]
-        ADDSS     XMM1, DWORD PTR [R8 + RAX * 4 + 8]
-        MOVSS     DWORD PTR [R8 + RAX * 4], XMM4
-        MOVSS     DWORD PTR [R8 + RAX * 4 + 4], XMM5
-        MOVSS     DWORD PTR [R8 + RAX * 4 + 8], XMM1
-
-        LEA       EDX, [EAX + 2]
-        SHR       EAX, BlockShift
+@Write:
+        // Add the values in the original order, the rounding depends on it
+        MOV       RSI, [RCX].TVPR3Buffer.BandValues
+        MOV       RDI, [RCX].TVPR3Buffer.BandMap
+        XOR       R12D, R12D
+@WritePiece:
+        MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.Positions]
+        TEST      EAX, EAX
+        JS        @WriteWide
+        MOV       EDX, EAX
+        AND       EDX, 3
+        SHR       EAX, 2
+        ADD       EDX, EAX
         SHR       EDX, BlockShift
-        MOV       BYTE PTR [R9 + RAX], 1
-        MOV       BYTE PTR [R9 + RDX], 1
-        JMP       @NextRow
+        MOV       BYTE PTR [RDI + RDX], 1
+        MOVUPS    XMM0, [RSI + RAX * 4]
+        ADDPS     XMM0, [RCX + R12 * 4 + TVPR3Buffer.Values4]
+        MOVUPS    [RSI + RAX * 4], XMM0
+        SHR       EAX, BlockShift
+        MOV       BYTE PTR [RDI + RAX], 1
+@NextPiece:
+        ADD       R12D, 4
+        CMP       R12D, R9D
+        JB        @WritePiece
+
+        MOV       EAX, [RCX].TVPR3Buffer.Long
+        SUB       EAX, 16
+        JG        @NextRows
+        MOV       EDX, [RCX].TVPR3Buffer.Lane
+        XOR       R9D, R9D
+        XOR       R11D, R11D
+        CMP       [RCX].TVPR3Buffer.Long, 0
+        JNE       @NextLane
+@Next:
+        TEST      R8D, R8D
+        JZ        @Done
+        CMP       EDX, 16
+        JB        @Lane
+        JMP       @Group
+
+@NextRows:
+        MOV       [RCX].TVPR3Buffer.Long, EAX
+        CMP       R9D, EAX
+        CMOVG     R9D, EAX
+        XOR       R11D, R11D
+        XOR       R12D, R12D
+        MOVAPS    XMM7, [RCX + TVPR3Buffer.PieceRows]
+        ADDPS     XMM7, [RCX].TVPR3Buffer.Four
+        MOVAPS    [RCX + TVPR3Buffer.PieceRows], XMM7
+        JMP       @Rows
+
+@SkipGroup:
+        ADD       R10D, 32
+        SUB       R8D, 4
+        JG        @Group
+        XOR       R8D, R8D
+        MOV       EDX, 16
+        JMP       @Calculate
+
+@Tail:
+        // Less than four edges left. Take some of those before them again, but skip them.
+        MOV       EDX, 4
+        SUB       EDX, R8D
+        SHL       EDX, 3
+        SUB       RAX, RDX
+        SHR       EDX, 1
+        JMP       @Load
+
+@Few:
+        // Less than four edges at all, don't read behind the last point
+        XOR       EDX, EDX
+        LEA       RAX, [RBX + R10]
+        XORPS     XMM1, XMM1
+        XORPS     XMM3, XMM3
+        MOVUPS    XMM0, [RAX]
+        MOVQ      XMM2, [RAX + 8]
+        CMP       R8D, 2
+        JB        @Loaded
+        MOVQ      XMM1, [RAX + 16]
+        MOVHPS    XMM2, [RAX + 16]
+        JE        @Loaded
+        MOVHPS    XMM1, [RAX + 24]
+        MOVQ      XMM3, [RAX + 24]
+        JMP       @Loaded
 
 @Wide:
-        // First pixel, a triangle
-        CVTSI2SS  XMM6, R10D
-        SUBSS     XMM6, XMM5                    // F
-        MOVAPS    XMM2, XMM6
-        MULSS     XMM2, XMM2
-        MULSS     XMM2, [RCX].TVPR3Buffer.HalfSlope
-        ADDSS     XMM6, DWORD PTR [RCX].TVPR3Buffer.Half
-        MULSS     XMM6, [RCX].TVPR3Buffer.Slope
-        SUBSS     XMM6, XMM2                    // Second pixel
-        ADDSS     XMM2, DWORD PTR [R8 + RAX * 4]
-        ADDSS     XMM6, DWORD PTR [R8 + RAX * 4 + 4]
-        MOVSS     DWORD PTR [R8 + RAX * 4], XMM2
-        MOVSS     DWORD PTR [R8 + RAX * 4 + 4], XMM6
+        // XMM5 = Pieces with more than two pixels, the others keep their values. The
+        // first pixel is a triangle.
+        ADDPS     XMM3, [RCX].TVPR3Buffer.One
+        SUBPS     XMM3, [RCX].TVPR3Buffer.Xl   // F
+        MOVDQA    [RCX].TVPR3Buffer.Index, XMM7
+        MOVAPS    XMM7, XMM3
+        MULPS     XMM7, XMM7
+        MULPS     XMM7, [RCX].TVPR3Buffer.HalfSlope
+        ADDPS     XMM3, [RCX].TVPR3Buffer.Half
+        MULPS     XMM3, [RCX].TVPR3Buffer.Slope
+        SUBPS     XMM3, XMM7                    // Second pixel
+        XORPS     XMM7, XMM2
+        ANDPS     XMM7, XMM5
+        XORPS     XMM2, XMM7
+        XORPS     XMM3, XMM0
+        ANDPS     XMM3, XMM5
+        XORPS     XMM0, XMM3
+
+        // Three pixels are written like the others
+        CVTTPS2DQ XMM3, [RCX].TVPR3Buffer.Xr   // Last pixel
+        CVTTPS2DQ XMM4, [RCX].TVPR3Buffer.Xl
+        MOVDQA    XMM6, XMM3
+        PSUBD     XMM6, XMM4                    // Pixels - 1
+        MOVDQA    XMM7, [RCX].TVPR3Buffer.Index
+        PSUBD     XMM7, XMM5
+        MOVDQA    XMM4, XMM6
+        PCMPGTD   XMM4, [RCX].TVPR3Buffer.Two
+        PAND      XMM4, XMM5
+        MOVMSKPS  EAX, XMM4
+        PSLLD     XMM4, 31
+        POR       XMM7, XMM4                    // Sign bit = @WriteWide
+        MOVDQA    [RCX].TVPR3Buffer.LastPixel, XMM6
 
         // Last pixel, all but a triangle
-        CVTSI2SS  XMM6, EDX
-        SUBSS     XMM1, XMM6
-        MULSS     XMM1, XMM1
-        MULSS     XMM1, [RCX].TVPR3Buffer.HalfSlope
-        SUBSS     XMM4, XMM1
-        SUBSS     XMM6, DWORD PTR [RCX].TVPR3Buffer.Half
-        SUBSS     XMM6, XMM5
-        MULSS     XMM6, [RCX].TVPR3Buffer.Slope
-        SUBSS     XMM4, XMM6
-        ADDSS     XMM4, DWORD PTR [R8 + RDX * 4]
-        ADDSS     XMM1, DWORD PTR [R8 + RDX * 4 + 4]
-        MOVSS     DWORD PTR [R8 + RDX * 4], XMM4
-        MOVSS     DWORD PTR [R8 + RDX * 4 + 4], XMM1
+        CVTDQ2PS  XMM3, XMM3
+        MOVAPS    XMM4, [RCX].TVPR3Buffer.Xr
+        SUBPS     XMM4, XMM3
+        MULPS     XMM4, XMM4
+        MULPS     XMM4, [RCX].TVPR3Buffer.HalfSlope
+        SUBPS     XMM3, [RCX].TVPR3Buffer.Half
+        SUBPS     XMM3, [RCX].TVPR3Buffer.Xl
+        MULPS     XMM3, [RCX].TVPR3Buffer.Slope
+        MOVAPS    XMM6, [RCX].TVPR3Buffer.D
+        SUBPS     XMM6, XMM4
+        SUBPS     XMM6, XMM3
+        XORPS     XMM6, XMM1
+        ANDPS     XMM6, XMM5
+        XORPS     XMM1, XMM6
+        ANDPS     XMM4, XMM5
+        TEST      EAX, EAX
+        JZ        @Transpose
+        XOR       EDX, EDX
+@StoreWide:
+        LEA       EAX, [R12D + EDX]
+        MOV       EAX, DWORD PTR [RCX + RAX + TVPR3Buffer.PieceSlots]
+        MOVSS     XMM3, DWORD PTR [RCX + RDX + TVPR3Buffer.LastPixel]
+        MOVSS     DWORD PTR [RCX + RAX + TVPR3Buffer.LastPixels], XMM3
+        MOVSS     XMM3, DWORD PTR [RCX + RDX + TVPR3Buffer.Slope]
+        MOVSS     DWORD PTR [RCX + RAX + TVPR3Buffer.Slopes], XMM3
+        ADD       EDX, 4
+        CMP       EDX, 16
+        JB        @StoreWide
+        JMP       @Transpose
 
-        // Pixels in the middle
-        MOVSS     XMM2, [RCX].TVPR3Buffer.Slope
-        INC       R10D
-        CMP       R10D, EDX
-        JGE       @Mark
+@WriteWide:
+        AND       EAX, $7FFFFFFF
+        SHR       EAX, 2
+        MOV       EDX, DWORD PTR [RCX + R12 + TVPR3Buffer.LastPixels]
+        ADD       EDX, EAX                      // Last pixel
+        MOVQ      XMM0, [RCX + R12 * 4 + TVPR3Buffer.Values4]
+        MOVQ      XMM1, [RSI + RAX * 4]
+        ADDPS     XMM0, XMM1
+        MOVQ      [RSI + RAX * 4], XMM0
+        MOVQ      XMM0, [RCX + R12 * 4 + TVPR3Buffer.Values4 + 8]
+        MOVQ      XMM1, [RSI + RDX * 4]
+        ADDPS     XMM0, XMM1
+        MOVQ      [RSI + RDX * 4], XMM0
+        MOVSS     XMM2, DWORD PTR [RCX + R12 + TVPR3Buffer.Slopes]
+        ADD       EAX, 2
 @Middle:
-        MOVSS     XMM6, DWORD PTR [R8 + R10 * 4]
-        ADDSS     XMM6, XMM2
-        MOVSS     DWORD PTR [R8 + R10 * 4], XMM6
-        INC       R10D
-        CMP       R10D, EDX
-        JL        @Middle
-
-@Mark:
-        INC       EDX
-        SHR       EAX, BlockShift
-        SHR       EDX, BlockShift
-@MarkLoop:
-        MOV       BYTE PTR [R9 + RAX], 1
+        MOVSS     XMM0, DWORD PTR [RSI + RAX * 4]
+        ADDSS     XMM0, XMM2
+        MOVSS     DWORD PTR [RSI + RAX * 4], XMM0
         INC       EAX
         CMP       EAX, EDX
-        JLE       @MarkLoop
-
-@NextRow:
-        MOVAPS    XMM1, XMM3                    // Next Xa
-        ADDSS     XMM7, DWORD PTR [RCX].TVPR3Buffer.One
-        ADD       R8, [RCX].TVPR3Buffer.Stride
-        ADD       R9, [RCX].TVPR3Buffer.MapStride
-        UCOMISS   XMM0, DWORD PTR [RCX].TVPR3Buffer.Y1
-        JB        @FlatLoop
-@NextEdge:
-        ADD       RBX, 8
-        DEC       ESI
-        JNZ       @Edge
+        JL        @Middle
+        INC       EDX
+        SHR       EDX, BlockShift
+        MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.Positions]
+        AND       EAX, $7FFFFFFF
+        SHR       EAX, 2 + BlockShift
+@Mark:
+        MOV       BYTE PTR [RDI + RAX], 1
+        INC       EAX
+        CMP       EAX, EDX
+        JLE       @Mark
+        JMP       @NextPiece
 @Done:
 
 {$else}
@@ -1230,97 +1619,242 @@ asm
         PUSH      ESI
         PUSH      EDI
         PUSH      EBP
-        PUSH      ECX                           // [ESP] <- Count
         MOV       EBX, EAX
-        MOV       EBP, EDX
+        MOV       EBP, EDX                      // EBP <- Edge
+        XOR       ESI, ESI                      // ESI <- Number of pieces * 4
+        XOR       EDI, EDI                      // EDI <- Pieces with more than one pixel * 4
+        TEST      ECX, ECX
+        JLE       @Done
+        // With only a few edges a list isn't worth it
+        XOR       EDX, EDX
+        MOV       EAX, 16
+        CMP       ECX, DirectEdges
+        CMOVLE    EAX, EDX
+        MOV       [EBX].TVPR3Buffer.MaxCount, EAX
+        CMP       ECX, 4
+        JL        @Few
 
-@Edge:
-
-        // XMM0 <- Start, relative to the origin
-        // XMM3 <- Its pixel
-        MOVQ      XMM0, [EBP]
+@Group:
+        // Four edges at once. First as if they were inside a single pixel, like most edges
+        // of small text.
+        XOR       EDX, EDX                      // First edge
+        MOV       EAX, EBP
+        CMP       ECX, 4
+        JL        @Tail
+@Load:
+        MOVUPS    XMM0, [EAX]
+        MOVUPS    XMM1, [EAX + 16]
+        MOVUPS    XMM2, [EAX + 8]
+        MOVUPS    XMM3, [EAX + 24]
+@Loaded:
         SUBPS     XMM0, [EBX].TVPR3Buffer.Origin
-        CVTTPS2DQ XMM3, XMM0
-
-        MOVQ      XMM1, [EBP + 8]
         SUBPS     XMM1, [EBX].TVPR3Buffer.Origin
-        CVTTPS2DQ XMM7, XMM1
-        PCMPEQD   XMM7, XMM3
-        MOVMSKPS  EAX, XMM7
-        CMP       EAX, 15
-        JE        @Pixel
+        SUBPS     XMM2, [EBX].TVPR3Buffer.Origin
+        SUBPS     XMM3, [EBX].TVPR3Buffer.Origin
+        MOVAPS    XMM4, XMM0
+        MOVAPS    XMM5, XMM2
+        SHUFPS    XMM0, XMM1, 136               // X0
+        SHUFPS    XMM4, XMM1, 221               // Y0
+        SHUFPS    XMM2, XMM3, 136               // X1
+        SHUFPS    XMM5, XMM3, 221               // Y1
+
+        // Parts inside the band
+        MOVAPS    XMM6, XMM4
+        MOVAPS    XMM7, XMM4
+        MINPS     XMM6, XMM5
+        MAXPS     XMM7, XMM5
+        MAXPS     XMM6, [EBX].TVPR3Buffer.FirstRow // Top
+        MINPS     XMM7, [EBX].TVPR3Buffer.LastRow // Bottom
+        MOVAPS    [EBX].TVPR3Buffer.Top, XMM6
+        MOVAPS    [EBX].TVPR3Buffer.Bottom, XMM7
+        CMPLTPS   XMM6, XMM7
+        MOVMSKPS  EAX, XMM6
+        TEST      EAX, EAX
+        JZ        @SkipGroup                    // All horizontal or in another band
+
+        CVTTPS2DQ XMM1, XMM0                    // Column
+        CVTTPS2DQ XMM3, XMM2
+        PCMPEQD   XMM3, XMM1
+        CVTTPS2DQ XMM6, XMM4                    // Row
+        CVTTPS2DQ XMM7, XMM5
+        PCMPEQD   XMM7, XMM6
+        PAND      XMM3, XMM7                    // XMM3 <- inside a single pixel
+        CVTDQ2PS  XMM7, XMM1
+        SUBPS     XMM0, XMM7
+        SUBPS     XMM2, XMM7
+        ADDPS     XMM0, XMM2
+        MULPS     XMM0, [EBX].TVPR3Buffer.Half // Average position
+        MOVAPS    XMM2, XMM5
+        SUBPS     XMM2, XMM4                    // D
+        MULPS     XMM0, XMM2                    // M
+        SUBPS     XMM2, XMM0                    // D - M
+        MOVAPS    XMM7, XMM2
+        UNPCKLPS  XMM7, XMM0
+        UNPCKHPS  XMM2, XMM0
+        MOVAPS    [EBX + TVPR3Buffer.PixelValues + 0], XMM7
+        MOVAPS    [EBX + TVPR3Buffer.PixelValues + 16], XMM2
+
+        // Position of the values * 4 + 1 = one pixel
+        CVTDQ2PS  XMM6, XMM6
+        SUBPS     XMM6, [EBX].TVPR3Buffer.FirstRow
+        MULPS     XMM6, [EBX].TVPR3Buffer.BlocksPerRow
+        CVTPS2DQ  XMM6, XMM6
+        PSLLD     XMM6, BlockShift
+        PADDD     XMM6, XMM1
+        PSLLD     XMM6, 2
+        POR       XMM6, [EBX].TVPR3Buffer.IntOne
+        MOVDQA    [EBX].TVPR3Buffer.PixelPositions, XMM6
+
+        // Rows of the edges inside the band
+        MOVAPS    XMM4, [EBX].TVPR3Buffer.Top
+        MOVAPS    XMM5, [EBX].TVPR3Buffer.Bottom
+        CVTTPS2DQ XMM1, XMM5
+        CVTDQ2PS  XMM2, XMM1
+        CMPLTPS   XMM2, XMM5
+        PSUBD     XMM1, XMM2                    // Bottom, rounded up
+        CVTTPS2DQ XMM2, XMM4
+        PSUBD     XMM1, XMM2
+        CMPLTPS   XMM4, XMM5
+        PAND      XMM1, XMM4                    // 0 = horizontal or in another band
+        PSLLD     XMM1, 2
+        CVTDQ2PS  XMM2, XMM2
+        MOVAPS    [EBX].TVPR3Buffer.EdgeRows, XMM2
+        MOVDQA    [EBX].TVPR3Buffer.PieceCounts, XMM1 // * 4
+        PANDN     XMM3, XMM1
+        MOVDQA    [EBX].TVPR3Buffer.OtherCounts, XMM3 // * 4, without those inside a single pixel
+
+@Lane:
+        // Always store the values and four pieces, the next edge overwrites what is too
+        // much. No other jumps, so it doesn't matter how the edges are mixed.
+        MOV       EAX, DWORD PTR [EBX + EDX + TVPR3Buffer.OtherCounts]
+        CMP       EAX, [EBX].TVPR3Buffer.MaxCount
+        JG        @Long
+        MOVQ      XMM0, [EBX + EDX * 2 + TVPR3Buffer.PixelValues]
+        MOVAPS    [EBX + ESI * 4 + TVPR3Buffer.Values4], XMM0
+        MOVSS     XMM1, DWORD PTR [EBX + EDX + TVPR3Buffer.PixelPositions]
+        MOVSS     DWORD PTR [EBX + ESI + TVPR3Buffer.Positions], XMM1
+        MOVSS     XMM1, DWORD PTR [EBX + EDX + TVPR3Buffer.EdgeRows]
+        SHUFPS    XMM1, XMM1, 0
+        ADDPS     XMM1, [EBX].TVPR3Buffer.Ramp
+        MOVUPS    [EBX + EDI + TVPR3Buffer.PieceRows], XMM1
+        MOVD      XMM2, EBP
+        PSHUFD    XMM2, XMM2, 0
+        MOVDQU    [EBX + EDI + TVPR3Buffer.PieceEdges], XMM2
+        MOVD      XMM3, ESI
+        PSHUFD    XMM3, XMM3, 0
+        PADDD     XMM3, [EBX].TVPR3Buffer.SlotRamp
+        MOVDQU    [EBX + EDI + TVPR3Buffer.PieceSlots], XMM3
+        ADD       EDI, EAX
+        ADD       ESI, DWORD PTR [EBX + EDX + TVPR3Buffer.PieceCounts]
+@NextLane:
+        ADD       EBP, 8
+        ADD       EDX, 4
+        DEC       ECX
+        JZ        @Calculate
+        CMP       EDX, 16
+        JB        @Lane
+        CMP       ESI, MaxPieces * 4
+        JB        @Group
+
+@Calculate:
+        MOV       [EBX].TVPR3Buffer.Lane, EDX
+        TEST      ESI, ESI
+        JZ        @Next
+        MOV       [EBX].TVPR3Buffer.SaveP, EBP
+        MOV       [EBX].TVPR3Buffer.SaveCount, ECX
+        MOV       [EBX].TVPR3Buffer.Long, 0
+        TEST      EDI, EDI
+        JZ        @Write
+        // Fill the last group, the results are not used
+        MOVSS     XMM0, DWORD PTR [EBX + EDI + TVPR3Buffer.PieceRows - 4]
+        MOVSS     XMM1, DWORD PTR [EBX + EDI + TVPR3Buffer.PieceEdges - 4]
+        SHUFPS    XMM0, XMM0, 0
+        SHUFPS    XMM1, XMM1, 0
+        MOVUPS    [EBX + EDI + TVPR3Buffer.PieceRows], XMM0
+        MOVUPS    [EBX + EDI + TVPR3Buffer.PieceEdges], XMM1
+        MOVAPS    XMM2, [EBX].TVPR3Buffer.UnusedSlots
+        MOVUPS    [EBX + EDI + TVPR3Buffer.PieceSlots], XMM2
+        XOR       EBP, EBP
+        JMP       @Pieces
 
 @Long:
-        // Sort by Y
-        MOVAPS    XMM2, XMM1
-        MOVAPS    XMM3, XMM0
-        SHUFPS    XMM2, XMM2, $55
-        SHUFPS    XMM3, XMM3, $55
-        CMPLTPS   XMM2, XMM3
-        MOVAPS    XMM3, XMM0
-        XORPS     XMM3, XMM1
-        ANDPS     XMM3, XMM2
-        XORPS     XMM0, XMM3                    // XMM0 <- [. . Y0 X0]
-        XORPS     XMM1, XMM3                    // XMM1 <- [. . Y1 X1]
-        PSLLD     XMM2, 31
-        ORPS      XMM2, [EBX].TVPR3Buffer.One   // XMM2 <- Sign
-
-        MOVAPS    XMM5, XMM0
-        MOVAPS    XMM6, XMM1
-        SHUFPS    XMM5, XMM5, $55               // Y0
-        SHUFPS    XMM6, XMM6, $55               // Y1
-        MOVAPS    XMM4, XMM6
-        SUBPS     XMM4, XMM5                    // DY
-        MOVSS     [EBX].TVPR3Buffer.MaxX, XMM1    // For @Flat
-        SUBPS     XMM1, XMM0                    // XMM1 <- [. . DY DX]
-
-        // Horizontal or in another band
-        UCOMISS   XMM5, XMM6
-        JAE       @NextEdge
-        UCOMISS   XMM6, DWORD PTR [EBX].TVPR3Buffer.FirstRow
-        JBE       @NextEdge
-        UCOMISS   XMM5, DWORD PTR [EBX].TVPR3Buffer.LastRow
-        JAE       @NextEdge
-
-        // Abs(DX) > DY?
-        MOVAPS    XMM3, XMM1
-        ANDPS     XMM3, [EBX].TVPR3Buffer.AbsMask
-        UCOMISS   XMM3, XMM4
-        JA        @Flat
-
-        MOVAPS    [EBX].TVPR3Buffer.Sign, XMM2
-        SHUFPS    XMM0, XMM0, 0
-        MOVAPS    [EBX].TVPR3Buffer.X0, XMM0
-        MOVAPS    [EBX].TVPR3Buffer.Y0, XMM5
-
-        DIVSS     XMM1, XMM4                    // K = DX / DY
-        MAXSS     XMM3, DWORD PTR [EBX].TVPR3Buffer.Tiny
-        DIVSS     XMM4, XMM3                    // DY / Abs(DX)
-        SHUFPS    XMM1, XMM1, 0
-        SHUFPS    XMM4, XMM4, 0
-        MULPS     XMM4, [EBX].TVPR3Buffer.Half
-        MULPS     XMM4, XMM2
-        MOVAPS    [EBX].TVPR3Buffer.K, XMM1
-        MOVAPS    [EBX].TVPR3Buffer.InvK, XMM4
-
-        MINPS     XMM6, [EBX].TVPR3Buffer.LastRow
-        MOVAPS    [EBX].TVPR3Buffer.Y1, XMM6
-
-        // First row
-        CVTTSS2SI EAX, XMM5
-        CMP       EAX, [EBX].TVPR3Buffer.IntFirstRow
-        CMOVL     EAX, [EBX].TVPR3Buffer.IntFirstRow
-        CVTSI2SS  XMM7, EAX
+        // More than four rows or only a few edges, this edge alone. First the edges before it.
+        TEST      ESI, ESI
+        JNZ       @Calculate
+        MOV       [EBX].TVPR3Buffer.Lane, EDX
+        MOVUPS    XMM4, [EBP]
+        SUBPS     XMM4, [EBX].TVPR3Buffer.Origin // XMM4 <- [Y1 X1 Y0 X0]
+        MOVSS     XMM7, DWORD PTR [EBX + EDX + TVPR3Buffer.EdgeRows]
         SHUFPS    XMM7, XMM7, 0
-        ADDPS     XMM7, [EBX].TVPR3Buffer.Ramp
+        ADDPS     XMM7, [EBX].TVPR3Buffer.Ramp // XMM7 <- Rows
+        PSHUFD    XMM5, XMM4, 78                // XMM5 <- [Y0 X0 Y1 X1]
+        MOVAPS    XMM6, XMM5
+        SUBPS     XMM6, XMM4                    // XMM6 <- [. . DY DX]
+        MOVAPS    XMM0, XMM6
+        ANDPS     XMM0, [EBX].TVPR3Buffer.AbsMask
+        MOVAPS    XMM1, XMM0
+        SHUFPS    XMM1, XMM1, $55
+        UCOMISS   XMM0, XMM1
+        JA        @LongFlat                     // Abs(DX) > DY
+        MOV       [EBX].TVPR3Buffer.SaveCount, ECX
+
+        // Does it stay inside one column of pixels? Leave some room for rounding errors, but
+        // not if it's vertical.
+        MOVAPS    XMM2, XMM4
+        MOVAPS    XMM3, XMM4
+        MINSS     XMM2, XMM5
+        MAXSS     XMM3, XMM5
+        CMPNEQSS  XMM5, XMM4
+        ANDPS     XMM5, [EBX].TVPR3Buffer.Margin
+        SUBSS     XMM2, XMM5
+        ADDSS     XMM3, XMM5
+        CVTTSS2SI ECX, XMM2
+        CVTTSS2SI EDX, XMM3
+        SUB       ECX, EDX                      // 0 = one column, EDX
+
+        // K = DX / DY. Sort by Y, no change for K.
+        MOVAPS    XMM2, XMM6
+        SHUFPS    XMM2, XMM2, $55
+        MOVAPS    XMM3, XMM2
+        PSRAD     XMM3, 31                      // XMM3 <- Y1 < Y0
+        DIVSS     XMM6, XMM2
+        SHUFPS    XMM6, XMM6, 0
+        MOVAPS    [EBX].TVPR3Buffer.K, XMM6
+        PSHUFD    XMM5, XMM4, 78
+        MOVAPS    XMM2, XMM5
+        MAXPS     XMM2, XMM4
+        SHUFPS    XMM2, XMM2, $55
+        MINPS     XMM2, [EBX].TVPR3Buffer.LastRow
+        MOVAPS    [EBX].TVPR3Buffer.Y1, XMM2
+        XORPS     XMM5, XMM4
+        ANDPS     XMM5, XMM3
+        XORPS     XMM4, XMM5
+        MOVAPS    XMM5, XMM4
+        SHUFPS    XMM4, XMM4, 0
+        SHUFPS    XMM5, XMM5, $55
+        MOVAPS    [EBX].TVPR3Buffer.X0, XMM4
+        MOVAPS    [EBX].TVPR3Buffer.Y0, XMM5
+        PSLLD     XMM3, 31
+        ORPS      XMM3, [EBX].TVPR3Buffer.One
+        MOVAPS    [EBX].TVPR3Buffer.Sign, XMM3
+        CVTTSS2SI EAX, XMM7
         MOV       ESI, EAX
         IMUL      ESI, [EBX].TVPR3Buffer.Stride
         ADD       ESI, [EBX].TVPR3Buffer.Values
         MOV       EDI, EAX
         IMUL      EDI, [EBX].TVPR3Buffer.MapStride
         ADD       EDI, [EBX].TVPR3Buffer.Map
+        TEST      ECX, ECX
+        JZ        @Column
+        // DY / Abs(DX)
+        MAXSS     XMM0, DWORD PTR [EBX].TVPR3Buffer.Tiny
+        DIVSS     XMM1, XMM0
+        SHUFPS    XMM1, XMM1, 0
+        MULPS     XMM1, [EBX].TVPR3Buffer.Half
+        MULPS     XMM1, XMM3
+        MOVAPS    [EBX].TVPR3Buffer.InvK, XMM1
 
-@Loop:
+@Steep:
         MOVAPS    XMM0, XMM7
         MOVAPS    XMM1, XMM7
         ADDPS     XMM1, [EBX].TVPR3Buffer.One
@@ -1399,7 +1933,7 @@ asm
         OR        BYTE PTR [EDI + EAX], CL
         OR        BYTE PTR [EDI + EDX], CL
         SHR       ECX, 8
-        JZ        @NextEdge                     // The edge ends here
+        JZ        @LongDone                     // The edge ends here
         ADD       ESI, [EBX].TVPR3Buffer.Stride
         ADD       EDI, [EBX].TVPR3Buffer.MapStride
 
@@ -1431,238 +1965,458 @@ asm
 
         ADDPS     XMM7, [EBX].TVPR3Buffer.Four
         UCOMISS   XMM7, DWORD PTR [EBX].TVPR3Buffer.Y1
-        JB        @Loop
+        JB        @Steep
+        JMP       @LongDone
 
-        JMP       @NextEdge
-
-@Pixel:
-        // Inside a single pixel, like most edges of small text. No need to sort.
-        // XMM3 <- [. . Row Column]
-        MOVAPS    XMM2, XMM0
-        UNPCKLPS  XMM2, XMM1                    // [Y1 Y0 X1 X0]
-        MOVHLPS   XMM2, XMM2
-        MOVAPS    XMM4, XMM2
-        SHUFPS    XMM4, XMM4, $55
-        UCOMISS   XMM2, XMM4
-        JE        @NextEdge                     // Horizontal
-        PSHUFD    XMM2, XMM3, $55
-        MOVD      EDX, XMM2
-        MOV       EAX, EDX
-        SUB       EAX, [EBX].TVPR3Buffer.IntFirstRow
-        CMP       EAX, [EBX].TVPR3Buffer.RowCount
-        JAE       @NextEdge                     // In another band
-
-        MOVD      EAX, XMM3
-        MOV       ESI, [EBX].TVPR3Buffer.Stride
-        IMUL      ESI, EDX
-        ADD       ESI, [EBX].TVPR3Buffer.Values
-        LEA       ESI, [ESI + EAX * 4]
-        IMUL      EDX, [EBX].TVPR3Buffer.MapStride
-        ADD       EDX, [EBX].TVPR3Buffer.Map
-        LEA       ECX, [EAX + 1]
+@Column:
+        // There's no second pixel. EDX = Column, XMM6 = Column
+        CVTSI2SS  XMM6, EDX
+        SHUFPS    XMM6, XMM6, 0
+        LEA       ESI, [ESI + EDX * 4]
+        MOV       EAX, [EBX].TVPR3Buffer.Lane
+        MOV       ECX, DWORD PTR [EBX + EAX + TVPR3Buffer.PieceCounts]
+        LEA       EAX, [EDX + 2]
         SHR       EAX, BlockShift
-        SHR       ECX, BlockShift
-        MOV       BYTE PTR [EDX + EAX], 1
-        MOV       BYTE PTR [EDX + ECX], 1
-        CVTDQ2PS  XMM5, XMM3
-
-@PixelLoop:
+        SHR       EDX, BlockShift
+@MarkColumn:
+        MOV       BYTE PTR [EDI + EDX], 1
+        MOV       BYTE PTR [EDI + EAX], 1
+        ADD       EDI, [EBX].TVPR3Buffer.MapStride
+        SUB       ECX, 4
+        JNZ       @MarkColumn
+        MOV       EAX, [EBX].TVPR3Buffer.Stride
+@ColumnLoop:
+        MOVAPS    XMM0, XMM7
+        MOVAPS    XMM1, XMM7
+        ADDPS     XMM1, [EBX].TVPR3Buffer.One
+        MAXPS     XMM0, [EBX].TVPR3Buffer.Y0
+        MINPS     XMM0, [EBX].TVPR3Buffer.Y1   // Ya
+        MINPS     XMM1, [EBX].TVPR3Buffer.Y1   // Yb
         MOVAPS    XMM2, XMM1
         SUBPS     XMM2, XMM0
-        SHUFPS    XMM2, XMM2, $55               // D
-        MOVAPS    XMM4, XMM1
-        SUBSS     XMM0, XMM5
-        SUBSS     XMM4, XMM5
-        ADDSS     XMM0, XMM4
-        MULSS     XMM0, DWORD PTR [EBX].TVPR3Buffer.Half // Average position
-        MULSS     XMM0, XMM2                    // M
-        SUBSS     XMM2, XMM0                    // D - M
-        ADDSS     XMM2, DWORD PTR [ESI]
-        MOVSS     DWORD PTR [ESI], XMM2
-        ADDSS     XMM0, DWORD PTR [ESI + 4]
-        MOVSS     DWORD PTR [ESI + 4], XMM0
+        MULPS     XMM2, [EBX].TVPR3Buffer.Sign // D, 0 below the edge
+        SUBPS     XMM0, [EBX].TVPR3Buffer.Y0
+        SUBPS     XMM1, [EBX].TVPR3Buffer.Y0
+        MULPS     XMM0, [EBX].TVPR3Buffer.K
+        MULPS     XMM1, [EBX].TVPR3Buffer.K
+        ADDPS     XMM0, [EBX].TVPR3Buffer.X0   // Xa
+        ADDPS     XMM1, [EBX].TVPR3Buffer.X0   // Xb
+        ADDPS     XMM0, XMM1
+        MULPS     XMM0, [EBX].TVPR3Buffer.Half
+        SUBPS     XMM0, XMM6                    // Average position
+        MULPS     XMM0, XMM2                    // M
+        SUBPS     XMM2, XMM0                    // D - M
+        MOVAPS    XMM1, XMM2
+        UNPCKLPS  XMM1, XMM0                    // Row 0 and 1
+        UNPCKHPS  XMM2, XMM0                    // Row 2 and 3
+        MOVQ      XMM0, [ESI]
+        MOVHPS    XMM0, [ESI + EAX]
+        ADDPS     XMM0, XMM1
+        MOVLPS    [ESI], XMM0
+        MOVHPS    [ESI + EAX], XMM0
+        LEA       ESI, [ESI + EAX * 2]
+        MOVQ      XMM0, [ESI]
+        MOVHPS    XMM0, [ESI + EAX]
+        ADDPS     XMM0, XMM2
+        MOVLPS    [ESI], XMM0
+        MOVHPS    [ESI + EAX], XMM0
+        LEA       ESI, [ESI + EAX * 2]
+        ADDPS     XMM7, [EBX].TVPR3Buffer.Four
+        UCOMISS   XMM7, DWORD PTR [EBX].TVPR3Buffer.Y1
+        JB        @ColumnLoop
 
-        // The next one is often in the same pixel
-        MOVAPS    XMM0, XMM1
-        ADD       EBP, 8
-        DEC       DWORD PTR [ESP]
-        JZ        @Done
-        MOVQ      XMM1, [EBP + 8]
+@LongDone:
+        XOR       ESI, ESI
+        XOR       EDI, EDI
+        MOV       ECX, [EBX].TVPR3Buffer.SaveCount
+        MOV       EDX, [EBX].TVPR3Buffer.Lane
+        JMP       @NextLane
+
+@LongFlat:
+        MOV       [EBX].TVPR3Buffer.SaveP, EBP
+        MOV       [EBX].TVPR3Buffer.SaveCount, ECX
+        MOV       [EBX].TVPR3Buffer.Long, EAX
+        MOV       ESI, 16
+        CMP       ESI, EAX
+        CMOVG     ESI, EAX
+        XOR       EBP, EBP
+        MOVAPS    [EBX + TVPR3Buffer.PieceRows], XMM7
+        MOVAPS    XMM1, [EBX].TVPR3Buffer.SlotRamp
+        MOVAPS    [EBX + TVPR3Buffer.PieceSlots], XMM1
+        MOVAPS    XMM0, XMM4
+        MOVAPS    XMM2, XMM4
+        MOVAPS    XMM5, XMM4
+        SHUFPS    XMM0, XMM0, 0
+        SHUFPS    XMM2, XMM2, $55
+        SHUFPS    XMM5, XMM5, $FF
+        SHUFPS    XMM4, XMM4, $AA
+        JMP       @Sort
+
+@Pieces:
+        MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.PieceEdges]
+        MOVUPS    XMM0, [EAX]
+        MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.PieceEdges + 4]
+        MOVUPS    XMM1, [EAX]
+        MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.PieceEdges + 8]
+        MOVUPS    XMM2, [EAX]
+        MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.PieceEdges + 12]
+        MOVUPS    XMM3, [EAX]
+        SUBPS     XMM0, [EBX].TVPR3Buffer.Origin
         SUBPS     XMM1, [EBX].TVPR3Buffer.Origin
-        CVTTPS2DQ XMM7, XMM1
-        PCMPEQD   XMM7, XMM3
-        MOVMSKPS  EAX, XMM7
-        CMP       EAX, 15
-        JE        @PixelLoop
-        JMP       @Long
-
-@Flat:
-        // Abs(DX) > DY, one row at a time. XMM3 = Abs(DX), MaxX = X1
-        MOVSS     DWORD PTR [EBX].TVPR3Buffer.X0, XMM0
-        MOVSS     DWORD PTR [EBX].TVPR3Buffer.Y0, XMM5
-        MOVSS     DWORD PTR [EBX].TVPR3Buffer.Sign, XMM2
-        MOVAPS    XMM7, XMM0
-        MINSS     XMM7, [EBX].TVPR3Buffer.MaxX
-        MAXSS     XMM0, [EBX].TVPR3Buffer.MaxX
-        MOVSS     [EBX].TVPR3Buffer.MinX, XMM7
-        MOVSS     [EBX].TVPR3Buffer.MaxX, XMM0
-
-        // K = DX / DY, Slope = Sign * DY / Abs(DX)
-        DIVSS     XMM1, XMM4
-        MOVSS     DWORD PTR [EBX].TVPR3Buffer.K, XMM1
-        MULSS     XMM4, XMM2
-        DIVSS     XMM4, XMM3
-        MOVSS     [EBX].TVPR3Buffer.Slope, XMM4
-        MULSS     XMM4, DWORD PTR [EBX].TVPR3Buffer.Half
-        MOVSS     [EBX].TVPR3Buffer.HalfSlope, XMM4
-
-        MINSS     XMM6, DWORD PTR [EBX].TVPR3Buffer.LastRow
-        MOVSS     DWORD PTR [EBX].TVPR3Buffer.Y1, XMM6
-
-        // First row
-        CVTTSS2SI EAX, XMM5
-        CMP       EAX, [EBX].TVPR3Buffer.IntFirstRow
-        CMOVL     EAX, [EBX].TVPR3Buffer.IntFirstRow
-        MOV       ESI, EAX
-        IMUL      ESI, [EBX].TVPR3Buffer.Stride
-        ADD       ESI, [EBX].TVPR3Buffer.Values
-        MOV       EDI, EAX
-        IMUL      EDI, [EBX].TVPR3Buffer.MapStride
-        ADD       EDI, [EBX].TVPR3Buffer.Map
-        CVTSI2SS  XMM7, EAX
-        ADDSS     XMM7, DWORD PTR [EBX].TVPR3Buffer.One     // XMM7 <- Row + 1
-
-        // Start of the edge or the band
-        MOVAPS    XMM0, XMM5
-        MAXSS     XMM0, DWORD PTR [EBX].TVPR3Buffer.FirstRow // XMM0 <- Ya
+        SUBPS     XMM2, [EBX].TVPR3Buffer.Origin
+        SUBPS     XMM3, [EBX].TVPR3Buffer.Origin
+        MOVAPS    XMM4, XMM0
+        UNPCKLPS  XMM0, XMM1
+        UNPCKHPS  XMM4, XMM1
+        MOVAPS    XMM5, XMM2
+        UNPCKLPS  XMM2, XMM3
+        UNPCKHPS  XMM5, XMM3
         MOVAPS    XMM1, XMM0
-        SUBSS     XMM1, XMM5
-        MULSS     XMM1, DWORD PTR [EBX].TVPR3Buffer.K
-        ADDSS     XMM1, DWORD PTR [EBX].TVPR3Buffer.X0
-        MINSS     XMM1, [EBX].TVPR3Buffer.MaxX
-        MAXSS     XMM1, [EBX].TVPR3Buffer.MinX              // XMM1 <- Xa
+        MOVLHPS   XMM0, XMM2                    // X0
+        MOVHLPS   XMM2, XMM1                    // Y0
+        MOVAPS    XMM3, XMM4
+        MOVLHPS   XMM4, XMM5                    // X1
+        MOVHLPS   XMM5, XMM3                    // Y1
 
-@FlatLoop:
-        // End of the edge in this row
+@Sort:
+        // Sort by Y
+        MOVAPS    XMM3, XMM5
+        CMPLTPS   XMM3, XMM2
+        MOVAPS    XMM1, XMM2
+        MINPS     XMM2, XMM5
+        MAXPS     XMM5, XMM1
+        MOVAPS    XMM1, XMM0
+        XORPS     XMM1, XMM4
+        ANDPS     XMM1, XMM3
+        XORPS     XMM0, XMM1
+        XORPS     XMM4, XMM1
+        MOVAPS    [EBX].TVPR3Buffer.X0, XMM0
+        MOVAPS    [EBX].TVPR3Buffer.Y0, XMM2
+        MOVAPS    [EBX].TVPR3Buffer.Y1, XMM5
+        PSLLD     XMM3, 31
+        ORPS      XMM3, [EBX].TVPR3Buffer.One
+        MOVAPS    [EBX].TVPR3Buffer.Sign, XMM3
+
+        // K = DX / DY
+        MOVAPS    XMM6, XMM5
+        SUBPS     XMM6, XMM2                    // DY
+        MOVAPS    XMM7, XMM4
+        SUBPS     XMM7, XMM0
         MOVAPS    XMM2, XMM7
-        MINSS     XMM2, DWORD PTR [EBX].TVPR3Buffer.Y1      // Yb
+        ANDPS     XMM2, [EBX].TVPR3Buffer.AbsMask // Abs(DX)
+        MOVAPS    XMM5, XMM6
+        MAXPS     XMM5, [EBX].TVPR3Buffer.MinDY
+        DIVPS     XMM7, XMM5
+        MOVAPS    [EBX].TVPR3Buffer.K, XMM7
+
+        // Almost horizontal edges can have large rounding errors, keep them between X0
+        // and X1. No limits if Abs(DX) <= DY.
+        MOVAPS    XMM5, XMM6
+        CMPLTPS   XMM5, XMM2
+        MOVAPS    [EBX].TVPR3Buffer.Flat, XMM5
+        ANDNPS    XMM5, [EBX].TVPR3Buffer.Huge
+        MOVAPS    XMM7, XMM0
+        MINPS     XMM7, XMM4
+        SUBPS     XMM7, XMM5
+        MOVAPS    [EBX].TVPR3Buffer.MinX, XMM7
+        MAXPS     XMM4, XMM0
+        ADDPS     XMM4, XMM5
+        MOVAPS    [EBX].TVPR3Buffer.MaxX, XMM4
+
+        // Slope = Sign * DY / Abs(DX)
+        MAXPS     XMM2, [EBX].TVPR3Buffer.Tiny
+        DIVPS     XMM6, XMM2
+        MULPS     XMM6, XMM3
+        MOVAPS    [EBX].TVPR3Buffer.Slope, XMM6
+        MULPS     XMM6, [EBX].TVPR3Buffer.Half
+        MOVAPS    [EBX].TVPR3Buffer.HalfSlope, XMM6
+        MOVAPS    XMM7, [EBX + EBP + TVPR3Buffer.PieceRows]
+
+@Rows:
+        MOVAPS    XMM0, XMM7
+        MOVAPS    XMM1, XMM7
+        ADDPS     XMM1, [EBX].TVPR3Buffer.One
+        MAXPS     XMM0, [EBX].TVPR3Buffer.Y0   // Ya
+        MINPS     XMM1, [EBX].TVPR3Buffer.Y1   // Yb
+        MOVAPS    XMM2, XMM1
+        SUBPS     XMM2, XMM0
+        MULPS     XMM2, [EBX].TVPR3Buffer.Sign
+        MOVAPS    [EBX].TVPR3Buffer.D, XMM2    // D
+        SUBPS     XMM0, [EBX].TVPR3Buffer.Y0
+        SUBPS     XMM1, [EBX].TVPR3Buffer.Y0
+        MULPS     XMM0, [EBX].TVPR3Buffer.K
+        MULPS     XMM1, [EBX].TVPR3Buffer.K
+        ADDPS     XMM0, [EBX].TVPR3Buffer.X0
+        ADDPS     XMM1, [EBX].TVPR3Buffer.X0
+        MINPS     XMM0, [EBX].TVPR3Buffer.MaxX
+        MINPS     XMM1, [EBX].TVPR3Buffer.MaxX
+        MAXPS     XMM0, [EBX].TVPR3Buffer.MinX // Xa
+        MAXPS     XMM1, [EBX].TVPR3Buffer.MinX // Xb
+        MOVAPS    XMM3, XMM0
+        MINPS     XMM0, XMM1
+        MAXPS     XMM1, XMM3
+        MOVAPS    [EBX].TVPR3Buffer.Xl, XMM0
+        MOVAPS    [EBX].TVPR3Buffer.Xr, XMM1
+        CVTTPS2DQ XMM3, XMM0                    // Column
+
+        // Position of the values * 4 + 2 = two pixels
+        SUBPS     XMM7, [EBX].TVPR3Buffer.FirstRow
+        MULPS     XMM7, [EBX].TVPR3Buffer.BlocksPerRow
+        CVTPS2DQ  XMM7, XMM7
+        PSLLD     XMM7, BlockShift
+        PADDD     XMM7, XMM3
+        PSLLD     XMM7, 2
+        POR       XMM7, [EBX].TVPR3Buffer.Two
+        CVTDQ2PS  XMM3, XMM3
+
+        // Average position. If Abs(DX) > DY subtract the column first, more accurate.
+        MOVAPS    XMM5, XMM3
+        ANDPS     XMM5, [EBX].TVPR3Buffer.Flat
+        SUBPS     XMM0, XMM5
+        MOVAPS    XMM6, XMM1
+        SUBPS     XMM6, XMM5
+        ADDPS     XMM0, XMM6
+        MULPS     XMM0, [EBX].TVPR3Buffer.Half
+        SUBPS     XMM5, XMM3
+        ADDPS     XMM0, XMM5
+        MULPS     XMM0, XMM2                    // M
+        SUBPS     XMM1, XMM3
+        SUBPS     XMM1, [EBX].TVPR3Buffer.One
+        XORPS     XMM4, XMM4
+        MAXPS     XMM1, XMM4                    // Width inside the second pixel
+        MOVAPS    XMM5, [EBX].TVPR3Buffer.One
+        CMPLEPS   XMM5, XMM1
+        ANDPS     XMM5, [EBX].TVPR3Buffer.Flat
+        MOVMSKPS  EAX, XMM5
+        MULPS     XMM1, XMM1
+        MULPS     XMM1, [EBX].TVPR3Buffer.HalfSlope // Q
+        SUBPS     XMM2, XMM0
+        ADDPS     XMM2, XMM1                    // D - M + Q
+        SUBPS     XMM0, XMM1
+        SUBPS     XMM0, XMM1                    // M - 2 * Q
+        TEST      EAX, EAX
+        JNZ       @Wide
+
+@Transpose:
+        MOVDQA    [EBX].TVPR3Buffer.Index, XMM7
         MOVAPS    XMM3, XMM2
-        SUBSS     XMM3, DWORD PTR [EBX].TVPR3Buffer.Y0
-        MULSS     XMM3, DWORD PTR [EBX].TVPR3Buffer.K
-        ADDSS     XMM3, DWORD PTR [EBX].TVPR3Buffer.X0
-        MINSS     XMM3, [EBX].TVPR3Buffer.MaxX
-        MAXSS     XMM3, [EBX].TVPR3Buffer.MinX              // Xb
-        MOVAPS    XMM4, XMM2
-        SUBSS     XMM4, XMM0
-        MULSS     XMM4, DWORD PTR [EBX].TVPR3Buffer.Sign    // D
-        MOVAPS    XMM0, XMM2                    // Next Ya
-
+        UNPCKLPS  XMM3, XMM0
+        UNPCKHPS  XMM2, XMM0
         MOVAPS    XMM5, XMM1
-        MINSS     XMM5, XMM3                    // Xl
-        MAXSS     XMM1, XMM3                    // Xr
-        CVTTSS2SI EAX, XMM5                    // Column
-        CVTTSS2SI EDX, XMM1                    // LastColumn
+        UNPCKLPS  XMM5, XMM4
+        UNPCKHPS  XMM1, XMM4
+        MOVAPS    XMM0, XMM3
+        MOVLHPS   XMM0, XMM5                    // Piece 0
+        MOVHLPS   XMM5, XMM3                    // Piece 1
+        MOVAPS    XMM3, XMM2
+        MOVLHPS   XMM3, XMM1                    // Piece 2
+        MOVHLPS   XMM1, XMM2                    // Piece 3
+        MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.PieceSlots + 0]
+        MOV       EDX, DWORD PTR [EBX + TVPR3Buffer.Index + 0]
+        MOVAPS    [EBX + EAX * 4 + TVPR3Buffer.Values4], XMM0
+        MOV       DWORD PTR [EBX + EAX + TVPR3Buffer.Positions], EDX
+        MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.PieceSlots + 4]
+        MOV       EDX, DWORD PTR [EBX + TVPR3Buffer.Index + 4]
+        MOVAPS    [EBX + EAX * 4 + TVPR3Buffer.Values4], XMM5
+        MOV       DWORD PTR [EBX + EAX + TVPR3Buffer.Positions], EDX
+        MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.PieceSlots + 8]
+        MOV       EDX, DWORD PTR [EBX + TVPR3Buffer.Index + 8]
+        MOVAPS    [EBX + EAX * 4 + TVPR3Buffer.Values4], XMM3
+        MOV       DWORD PTR [EBX + EAX + TVPR3Buffer.Positions], EDX
+        MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.PieceSlots + 12]
+        MOV       EDX, DWORD PTR [EBX + TVPR3Buffer.Index + 12]
+        MOVAPS    [EBX + EAX * 4 + TVPR3Buffer.Values4], XMM1
+        MOV       DWORD PTR [EBX + EAX + TVPR3Buffer.Positions], EDX
+        ADD       EBP, 16
+        CMP       EBP, EDI
+        JB        @Pieces
 
-        LEA       ECX, [EAX + 1]
-        CMP       EDX, ECX
-        JG        @Wide
-
-        // One or two pixels, same as in @Loop
-        CVTSI2SS  XMM6, EAX
-        SUBSS     XMM5, XMM6
-        SUBSS     XMM1, XMM6
-        ADDSS     XMM5, XMM1
-        MULSS     XMM5, DWORD PTR [EBX].TVPR3Buffer.Half
-        MULSS     XMM5, XMM4                    // M
-        XORPS     XMM6, XMM6
-        SUBSS     XMM1, DWORD PTR [EBX].TVPR3Buffer.One
-        MAXSS     XMM1, XMM6
-        MULSS     XMM1, XMM1
-        MULSS     XMM1, [EBX].TVPR3Buffer.HalfSlope         // Q
-        SUBSS     XMM4, XMM5
-        ADDSS     XMM4, XMM1                    // D - M + Q
-        SUBSS     XMM5, XMM1
-        SUBSS     XMM5, XMM1                    // M - 2 * Q
-        ADDSS     XMM4, DWORD PTR [ESI + EAX * 4]
-        ADDSS     XMM5, DWORD PTR [ESI + EAX * 4 + 4]
-        ADDSS     XMM1, DWORD PTR [ESI + EAX * 4 + 8]
-        MOVSS     DWORD PTR [ESI + EAX * 4], XMM4
-        MOVSS     DWORD PTR [ESI + EAX * 4 + 4], XMM5
-        MOVSS     DWORD PTR [ESI + EAX * 4 + 8], XMM1
-
-        LEA       EDX, [EAX + 2]
-        SHR       EAX, BlockShift
+@Write:
+        // Add the values in the original order, the rounding depends on it
+        MOV       EDI, [EBX].TVPR3Buffer.BandValues
+        MOV       ECX, [EBX].TVPR3Buffer.BandMap
+        XOR       EBP, EBP
+@WritePiece:
+        MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.Positions]
+        TEST      EAX, EAX
+        JS        @WriteWide
+        MOV       EDX, EAX
+        AND       EDX, 3
+        SHR       EAX, 2
+        ADD       EDX, EAX
         SHR       EDX, BlockShift
-        MOV       BYTE PTR [EDI + EAX], 1
-        MOV       BYTE PTR [EDI + EDX], 1
-        JMP       @NextRow
+        MOV       BYTE PTR [ECX + EDX], 1
+        MOVUPS    XMM0, [EDI + EAX * 4]
+        ADDPS     XMM0, [EBX + EBP * 4 + TVPR3Buffer.Values4]
+        MOVUPS    [EDI + EAX * 4], XMM0
+        SHR       EAX, BlockShift
+        MOV       BYTE PTR [ECX + EAX], 1
+@NextPiece:
+        ADD       EBP, 4
+        CMP       EBP, ESI
+        JB        @WritePiece
+
+        MOV       EAX, [EBX].TVPR3Buffer.Long
+        SUB       EAX, 16
+        JG        @NextRows
+        MOV       EBP, [EBX].TVPR3Buffer.SaveP
+        MOV       ECX, [EBX].TVPR3Buffer.SaveCount
+        MOV       EDX, [EBX].TVPR3Buffer.Lane
+        XOR       ESI, ESI
+        XOR       EDI, EDI
+        CMP       [EBX].TVPR3Buffer.Long, 0
+        JNE       @NextLane
+@Next:
+        TEST      ECX, ECX
+        JZ        @Done
+        CMP       EDX, 16
+        JB        @Lane
+        JMP       @Group
+
+@NextRows:
+        MOV       [EBX].TVPR3Buffer.Long, EAX
+        CMP       ESI, EAX
+        CMOVG     ESI, EAX
+        XOR       EDI, EDI
+        XOR       EBP, EBP
+        MOVAPS    XMM7, [EBX + TVPR3Buffer.PieceRows]
+        ADDPS     XMM7, [EBX].TVPR3Buffer.Four
+        MOVAPS    [EBX + TVPR3Buffer.PieceRows], XMM7
+        JMP       @Rows
+
+@SkipGroup:
+        ADD       EBP, 32
+        SUB       ECX, 4
+        JG        @Group
+        XOR       ECX, ECX
+        MOV       EDX, 16
+        JMP       @Calculate
+
+@Tail:
+        // Less than four edges left. Take some of those before them again, but skip them.
+        MOV       EDX, 4
+        SUB       EDX, ECX
+        SHL       EDX, 3
+        SUB       EAX, EDX
+        SHR       EDX, 1
+        JMP       @Load
+
+@Few:
+        // Less than four edges at all, don't read behind the last point
+        XOR       EDX, EDX
+        MOV       EAX, EBP
+        XORPS     XMM1, XMM1
+        XORPS     XMM3, XMM3
+        MOVUPS    XMM0, [EAX]
+        MOVQ      XMM2, [EAX + 8]
+        CMP       ECX, 2
+        JB        @Loaded
+        MOVQ      XMM1, [EAX + 16]
+        MOVHPS    XMM2, [EAX + 16]
+        JE        @Loaded
+        MOVHPS    XMM1, [EAX + 24]
+        MOVQ      XMM3, [EAX + 24]
+        JMP       @Loaded
 
 @Wide:
-        // First pixel, a triangle
-        CVTSI2SS  XMM6, ECX
-        SUBSS     XMM6, XMM5                    // F
-        MOVAPS    XMM2, XMM6
-        MULSS     XMM2, XMM2
-        MULSS     XMM2, [EBX].TVPR3Buffer.HalfSlope
-        ADDSS     XMM6, DWORD PTR [EBX].TVPR3Buffer.Half
-        MULSS     XMM6, [EBX].TVPR3Buffer.Slope
-        SUBSS     XMM6, XMM2                    // Second pixel
-        ADDSS     XMM2, DWORD PTR [ESI + EAX * 4]
-        ADDSS     XMM6, DWORD PTR [ESI + EAX * 4 + 4]
-        MOVSS     DWORD PTR [ESI + EAX * 4], XMM2
-        MOVSS     DWORD PTR [ESI + EAX * 4 + 4], XMM6
+        // XMM5 = Pieces with more than two pixels, the others keep their values. The
+        // first pixel is a triangle.
+        ADDPS     XMM3, [EBX].TVPR3Buffer.One
+        SUBPS     XMM3, [EBX].TVPR3Buffer.Xl   // F
+        MOVDQA    [EBX].TVPR3Buffer.Index, XMM7
+        MOVAPS    XMM7, XMM3
+        MULPS     XMM7, XMM7
+        MULPS     XMM7, [EBX].TVPR3Buffer.HalfSlope
+        ADDPS     XMM3, [EBX].TVPR3Buffer.Half
+        MULPS     XMM3, [EBX].TVPR3Buffer.Slope
+        SUBPS     XMM3, XMM7                    // Second pixel
+        XORPS     XMM7, XMM2
+        ANDPS     XMM7, XMM5
+        XORPS     XMM2, XMM7
+        XORPS     XMM3, XMM0
+        ANDPS     XMM3, XMM5
+        XORPS     XMM0, XMM3
+
+        // Three pixels are written like the others
+        CVTTPS2DQ XMM3, [EBX].TVPR3Buffer.Xr   // Last pixel
+        CVTTPS2DQ XMM4, [EBX].TVPR3Buffer.Xl
+        MOVDQA    XMM6, XMM3
+        PSUBD     XMM6, XMM4                    // Pixels - 1
+        MOVDQA    XMM7, [EBX].TVPR3Buffer.Index
+        PSUBD     XMM7, XMM5
+        MOVDQA    XMM4, XMM6
+        PCMPGTD   XMM4, [EBX].TVPR3Buffer.Two
+        PAND      XMM4, XMM5
+        MOVMSKPS  EAX, XMM4
+        PSLLD     XMM4, 31
+        POR       XMM7, XMM4                    // Sign bit = @WriteWide
+        MOVDQA    [EBX].TVPR3Buffer.LastPixel, XMM6
 
         // Last pixel, all but a triangle
-        CVTSI2SS  XMM6, EDX
-        SUBSS     XMM1, XMM6
-        MULSS     XMM1, XMM1
-        MULSS     XMM1, [EBX].TVPR3Buffer.HalfSlope
-        SUBSS     XMM4, XMM1
-        SUBSS     XMM6, DWORD PTR [EBX].TVPR3Buffer.Half
-        SUBSS     XMM6, XMM5
-        MULSS     XMM6, [EBX].TVPR3Buffer.Slope
-        SUBSS     XMM4, XMM6
-        ADDSS     XMM4, DWORD PTR [ESI + EDX * 4]
-        ADDSS     XMM1, DWORD PTR [ESI + EDX * 4 + 4]
-        MOVSS     DWORD PTR [ESI + EDX * 4], XMM4
-        MOVSS     DWORD PTR [ESI + EDX * 4 + 4], XMM1
+        CVTDQ2PS  XMM3, XMM3
+        MOVAPS    XMM4, [EBX].TVPR3Buffer.Xr
+        SUBPS     XMM4, XMM3
+        MULPS     XMM4, XMM4
+        MULPS     XMM4, [EBX].TVPR3Buffer.HalfSlope
+        SUBPS     XMM3, [EBX].TVPR3Buffer.Half
+        SUBPS     XMM3, [EBX].TVPR3Buffer.Xl
+        MULPS     XMM3, [EBX].TVPR3Buffer.Slope
+        MOVAPS    XMM6, [EBX].TVPR3Buffer.D
+        SUBPS     XMM6, XMM4
+        SUBPS     XMM6, XMM3
+        XORPS     XMM6, XMM1
+        ANDPS     XMM6, XMM5
+        XORPS     XMM1, XMM6
+        ANDPS     XMM4, XMM5
+        TEST      EAX, EAX
+        JZ        @Transpose
+        XOR       EDX, EDX
+@StoreWide:
+        LEA       EAX, [EBP + EDX]
+        MOV       EAX, DWORD PTR [EBX + EAX + TVPR3Buffer.PieceSlots]
+        MOVSS     XMM3, DWORD PTR [EBX + EDX + TVPR3Buffer.LastPixel]
+        MOVSS     DWORD PTR [EBX + EAX + TVPR3Buffer.LastPixels], XMM3
+        MOVSS     XMM3, DWORD PTR [EBX + EDX + TVPR3Buffer.Slope]
+        MOVSS     DWORD PTR [EBX + EAX + TVPR3Buffer.Slopes], XMM3
+        ADD       EDX, 4
+        CMP       EDX, 16
+        JB        @StoreWide
+        JMP       @Transpose
 
-        // Pixels in the middle
-        MOVSS     XMM2, [EBX].TVPR3Buffer.Slope
-        INC       ECX
-        CMP       ECX, EDX
-        JGE       @Mark
+@WriteWide:
+        AND       EAX, $7FFFFFFF
+        SHR       EAX, 2
+        MOV       EDX, DWORD PTR [EBX + EBP + TVPR3Buffer.LastPixels]
+        ADD       EDX, EAX                      // Last pixel
+        MOVQ      XMM0, [EBX + EBP * 4 + TVPR3Buffer.Values4]
+        MOVQ      XMM1, [EDI + EAX * 4]
+        ADDPS     XMM0, XMM1
+        MOVQ      [EDI + EAX * 4], XMM0
+        MOVQ      XMM0, [EBX + EBP * 4 + TVPR3Buffer.Values4 + 8]
+        MOVQ      XMM1, [EDI + EDX * 4]
+        ADDPS     XMM0, XMM1
+        MOVQ      [EDI + EDX * 4], XMM0
+        MOVSS     XMM2, DWORD PTR [EBX + EBP + TVPR3Buffer.Slopes]
+        ADD       EAX, 2
 @Middle:
-        MOVSS     XMM6, DWORD PTR [ESI + ECX * 4]
-        ADDSS     XMM6, XMM2
-        MOVSS     DWORD PTR [ESI + ECX * 4], XMM6
-        INC       ECX
-        CMP       ECX, EDX
-        JL        @Middle
-
-@Mark:
-        INC       EDX
-        SHR       EAX, BlockShift
-        SHR       EDX, BlockShift
-@MarkLoop:
-        MOV       BYTE PTR [EDI + EAX], 1
+        MOVSS     XMM0, DWORD PTR [EDI + EAX * 4]
+        ADDSS     XMM0, XMM2
+        MOVSS     DWORD PTR [EDI + EAX * 4], XMM0
         INC       EAX
         CMP       EAX, EDX
-        JLE       @MarkLoop
-
-@NextRow:
-        MOVAPS    XMM1, XMM3                    // Next Xa
-        ADDSS     XMM7, DWORD PTR [EBX].TVPR3Buffer.One
-        ADD       ESI, [EBX].TVPR3Buffer.Stride
-        ADD       EDI, [EBX].TVPR3Buffer.MapStride
-        UCOMISS   XMM0, DWORD PTR [EBX].TVPR3Buffer.Y1
-        JB        @FlatLoop
-@NextEdge:
-        ADD       EBP, 8
-        DEC       DWORD PTR [ESP]
-        JNZ       @Edge
+        JL        @Middle
+        INC       EDX
+        SHR       EDX, BlockShift
+        MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.Positions]
+        AND       EAX, $7FFFFFFF
+        SHR       EAX, 2 + BlockShift
+@Mark:
+        MOV       BYTE PTR [ECX + EAX], 1
+        INC       EAX
+        CMP       EAX, EDX
+        JLE       @Mark
+        JMP       @NextPiece
 @Done:
-        POP       ECX
         POP       EBP
         POP       EDI
         POP       ESI
@@ -2783,6 +3537,13 @@ begin
     FBuffer.Four[i] := 4;
     FBuffer.Ramp[i] := i;
     FBuffer.Tiny[i] := 1E-5;
+    FBuffer.MinDY[i] := 1E-30;
+    FBuffer.Huge[i] := 1E30;
+    FBuffer.Margin[i] := 1 / 128;
+    FBuffer.IntOne[i] := 1;
+    FBuffer.Two[i] := 2;
+    FBuffer.SlotRamp[i] := i * 4;
+    FBuffer.UnusedSlots[i] := (MaxPieces + 20) * 4;
     FBuffer.AbsMask[i] := $7FFFFFFF;
   end;
 end;
@@ -2826,10 +3587,10 @@ var
   Blocks: Integer;
   Size: NativeInt;
 begin
-  Blocks := (Width + ExtraColumns + BlockSize - 1) shr BlockShift;
+  // Always a zero in the map after the last block
+  Blocks := (Width + ExtraColumns + BlockSize - 1) shr BlockShift + 1;
   FBuffer.Stride := Blocks * (BlockSize * SizeOf(Single));
-  // Always a zero after the last block
-  FBuffer.MapStride := (Blocks + 8) and (not 7);
+  FBuffer.MapStride := Blocks;
 
   Size := FBuffer.Stride * (RowCount + ExtraRows);
   if (Size > FValuesSize) then
@@ -2865,13 +3626,18 @@ begin
 
   FBuffer.Origin[0] := Polygon.Left;
   FBuffer.Origin[1] := Polygon.Top;
+  FBuffer.Origin[2] := Polygon.Left;
+  FBuffer.Origin[3] := Polygon.Top;
   FBuffer.IntFirstRow := Row;
   FBuffer.RowCount := RowCount;
   for i := 0 to 3 do
   begin
     FBuffer.FirstRow[i] := Row;
     FBuffer.LastRow[i] := Row + RowCount;
+    FBuffer.BlocksPerRow[i] := FBuffer.MapStride;
   end;
+  FBuffer.BandValues := FValues;
+  FBuffer.BandMap := FMap;
   FBuffer.Values := FValues - Row * FBuffer.Stride;
   FBuffer.Map := FMap - Row * FBuffer.MapStride;
 end;

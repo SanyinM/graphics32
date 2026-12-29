@@ -41,6 +41,21 @@ The cumulative sum of the row, from left to right, is then the coverage.
 
 The edges can be added in any order. Nothing is sorted.
 
+### Four edges at once
+
+The shape of the edges changes all the time, especially in text: some are inside a single pixel, others cross two or three rows, or many pixels. The CPU can't predict jumps that depend on this. So the SSE2 version of `AddEdges` cuts the edges into pieces, one per row, and uses the same instructions for all of them:
+
+1. Take four neighbouring edges and calculate the values as if each of them were inside a single pixel. In small text this is often true. If none of them is in the band, continue with the next four.
+2. Put the pieces of the other edges into a list. Four pieces are always stored, and the next edge overwrites those that are too much.
+3. Calculate the pieces in the list, four at once. They can belong to different edges.
+4. Add all values to the buffer, in the order of the edges.
+
+Step 4 is needed because the rounding depends on the order of the additions. This way the pixels don't depend on how the edges are grouped, so they are the same with any number of threads.
+
+Edges with more than four rows are done alone, and so are all edges if there are four or less. Steep edges write four rows at a time directly, flat ones use steps 3 and 4.
+
+> **Note:** The position in the buffer is calculated with `Single`, so it's exact up to 2^24 blocks per band. This is enough for bitmaps with a width of about 4 million pixels.
+
 ## 2. From edges to coverage
 
 A complete shape, before and after the sum:
@@ -117,7 +132,7 @@ TPolygonRenderer32VPR3.PolyPolygonFS
    └─ RenderRows                for each band
       ├─ SetupBand
       ├─ AddContours            skips contours and ranges in other bands
-      │  ├─ AddEdges            several edges at once, 4 rows at a time with SSE2
+      │  ├─ AddEdges            four edges at once with SSE2
       │  └─ AddClippedEdges     if partly outside the clip rect
       │     ├─ AddEdges         the edges that are inside
       │     └─ AddOutsideEdge   moves the outer parts to the border
