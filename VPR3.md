@@ -86,6 +86,12 @@ Most spans are only a few pixels wide, so calling several functions for each of 
 
 If there is a lot to store this is done several times per band, so the values stay in the L1 cache. Fillers and the LCD renderers still get one span at a time (`RenderSpan`).
 
+### Narrow bands
+
+A long diagonal line is as wide as its bounding box, but inside a band it only touches a few columns. So for polygons with up to 16 points that are at least 256 pixels wide, `GetBandBlocks` first calculates which blocks the edges in the band can touch, with one more block on both sides. The buffer and the map then only cover these blocks. The rows are shorter and closer together in memory, and `FindRuns` has less to search. The larger the bitmap, the more this helps. The pixels are the same.
+
+Other polygons use the whole width. With more points, e.g. rings, it takes longer to find the columns than it saves.
+
 ## 4. Clipping
 
 The polygon isn't clipped. Edges outside the clip rect are moved to the border instead, since only their height matters for the pixels to the right of them.
@@ -130,6 +136,7 @@ TPolygonRenderer32VPR3.PolyPolygonFS
 │     └─ CalcRanges             top and bottom of every 16 edges
 └─ TVPR3Rasterizer.RenderPolygon
    └─ RenderRows                for each band
+      ├─ GetBandBlocks          only for wide polygons with a few points
       ├─ SetupBand
       ├─ AddContours            skips contours and ranges in other bands
       │  ├─ AddEdges            four edges at once with SSE2
@@ -258,6 +265,15 @@ Rendering the bands independently of each other was added later, before that eac
 | Thin and thick lines | 2-6 % | -2 to 1 % | -4 to -2 % |
 
 This was measured before the threads only compared 64 bands. With that, small circles are about 6 % faster at 3840 x 2160 and ellipses about 3 % (one scene per test), the others and the smaller sizes are within 2 %. It makes a larger difference if there are many bands: 100 small circles on a bitmap with 500 x 20000 pixels are 11 times faster.
+
+Narrow bands were added later. The gain for VPR3MT, with prepared polygons (100 per batch, 6 threads):
+
+| Test | 1280 x 720, Win64 | 1920 x 1080, Win64 | 3840 x 2160, Win64 | 3840 x 2160, Win32 |
+|---|---:|---:|---:|---:|
+| Thin lines | 4 % | 6 % | 14-17 % | 10 % |
+| Thick lines | 5 % | 7 % | 13-15 % | 11 % |
+
+With 1920 x 1080 pixels and Win32 it's about 2 %. There is no clear difference in the other tests.
 
 **Memory**, peak in KB, 1920 x 1080 pixels, Win64:
 
