@@ -3667,6 +3667,10 @@ var
 begin
   // Always a zero in the map after the last block
   Blocks := (Width + ExtraColumns + BlockSize - 1) shr BlockShift + 1;
+  // Avoid rows that are a multiple of 2048 bytes apart, they compete for the same few places
+  // in the L1 cache. Vertical edges were up to 20 % slower.
+  if (Blocks and 63 = 0) then
+    Inc(Blocks);
   FBuffer.Stride := Blocks * (BlockSize * SizeOf(Single));
   FBuffer.MapStride := Blocks;
 
