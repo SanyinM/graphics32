@@ -190,6 +190,7 @@ type
     One, Half, Four, Ramp, Tiny, MinDY, Huge, Margin: array[0..3] of Single;
     IntOne, Two, SlotRamp, UnusedSlots: array[0..3] of Integer;
     AbsMask: array[0..3] of Cardinal;
+    MiddleMask: array[0..7] of Cardinal; // Four times all bits, four times zero
     // Four edges
     PixelValues: array[0..7] of Single;
     PixelPositions, PieceCounts, OtherCounts: array[0..3] of Integer;
@@ -834,18 +835,20 @@ asm
         JL        @Few
 
 @Group:
-        // Four edges at once. First as if they were inside a single pixel, like most edges
-        // of small text.
+        // Step 1: Four edges at once, as if they were inside a single pixel, like most edges
+        // of small text
         XOR       EDX, EDX                      // First edge
         LEA       RAX, [RBX + R10]
         CMP       R8D, 4
         JL        @Tail
 @Load:
+        // Five points are four edges, the end of an edge is the start of the next one
         MOVUPS    XMM0, [RAX]
         MOVUPS    XMM1, [RAX + 16]
         MOVUPS    XMM2, [RAX + 8]
         MOVUPS    XMM3, [RAX + 24]
 @Loaded:
+        // Relative to the polygon. XMM0, XMM4, XMM2, XMM5 <- X0, Y0, X1, Y1 of the four edges
         SUBPS     XMM0, [RCX].TVPR3Buffer.Origin
         SUBPS     XMM1, [RCX].TVPR3Buffer.Origin
         SUBPS     XMM2, [RCX].TVPR3Buffer.Origin
@@ -871,6 +874,7 @@ asm
         TEST      EAX, EAX
         JZ        @SkipGroup                    // All horizontal or in another band
 
+        // Values of a single pixel: D - M and M
         CVTTPS2DQ XMM1, XMM0                    // Column
         CVTTPS2DQ XMM3, XMM2
         PCMPEQD   XMM3, XMM1
@@ -923,8 +927,9 @@ asm
         MOVDQA    [RCX].TVPR3Buffer.OtherCounts, XMM3 // * 4, without those inside a single pixel
 
 @Lane:
-        // Always store the values and four pieces, the next edge overwrites what is too
-        // much. No other jumps, so it doesn't matter how the edges are mixed.
+        // Step 2: Put the pieces of one edge into the list. Always store the values and four
+        // pieces, the next edge overwrites what is too much. No other jumps, so it doesn't
+        // matter how the edges are mixed.
         MOV       EAX, DWORD PTR [RCX + RDX + TVPR3Buffer.OtherCounts]
         CMP       EAX, R13D
         JG        @Long
@@ -946,6 +951,7 @@ asm
         ADD       R11D, EAX
         ADD       R9D, DWORD PTR [RCX + RDX + TVPR3Buffer.PieceCounts]
 @NextLane:
+        // Next edge. Calculate the list when it's full or there are no more edges.
         ADD       R10D, 8
         ADD       EDX, 4
         DEC       R8D
@@ -956,6 +962,7 @@ asm
         JB        @Group
 
 @Calculate:
+        // Calculate all pieces in the list and add them to the band
         MOV       [RCX].TVPR3Buffer.Lane, EDX
         TEST      R9D, R9D
         JZ        @Next
@@ -1053,6 +1060,7 @@ asm
         MOVAPS    [RCX].TVPR3Buffer.InvK, XMM1
 
 @Steep:
+        // Steep edge, max two pixels per row. Four rows at once, added directly to the band.
         MOVAPS    XMM0, XMM7
         MOVAPS    XMM1, XMM7
         ADDPS     XMM1, [RCX].TVPR3Buffer.One
@@ -1108,6 +1116,7 @@ asm
         MOVLHPS   XMM3, XMM1                    // Row 2
         MOVHLPS   XMM1, XMM2                    // Row 3
 
+        // Add the rows and mark the blocks. The bytes of the mask are 0 below the edge.
         MOV       EAX, DWORD PTR [RCX + TVPR3Buffer.Column + 0]
         MOVUPS    XMM2, [RSI + RAX * 4]
         ADDPS     XMM2, XMM0
@@ -1167,7 +1176,8 @@ asm
         JMP       @LongDone
 
 @Column:
-        // There's no second pixel. EDX = Column, XMM6 = Column
+        // Steep edge inside one column of pixels, there's no second pixel.
+        // EDX = Column, XMM6 = Column
         CVTSI2SS  XMM6, EDX
         SHUFPS    XMM6, XMM6, 0
         LEA       RSI, [RSI + RDX * 4]
@@ -1177,6 +1187,7 @@ asm
         SHR       EAX, BlockShift
         SHR       EDX, BlockShift
 @MarkColumn:
+        // Mark the blocks of all rows
         MOV       BYTE PTR [RDI + RDX], 1
         MOV       BYTE PTR [RDI + RAX], 1
         ADD       RDI, [RCX].TVPR3Buffer.MapStride
@@ -1184,6 +1195,7 @@ asm
         JNZ       @MarkColumn
         MOV       RAX, [RCX].TVPR3Buffer.Stride
 @ColumnLoop:
+        // Four rows at once, two values per row
         MOVAPS    XMM0, XMM7
         MOVAPS    XMM1, XMM7
         ADDPS     XMM1, [RCX].TVPR3Buffer.One
@@ -1224,12 +1236,14 @@ asm
         JB        @ColumnLoop
 
 @LongDone:
+        // The list is empty, continue with the next edge
         XOR       R9D, R9D
         XOR       R11D, R11D
         MOV       EDX, [RCX].TVPR3Buffer.Lane
         JMP       @NextLane
 
 @LongFlat:
+        // Flat edge, each row is a piece. Four rows at a time, the next ones in @NextRows.
         MOV       [RCX].TVPR3Buffer.Long, EAX
         MOV       R9D, 16
         CMP       R9D, EAX
@@ -1248,6 +1262,7 @@ asm
         JMP       @Sort
 
 @Pieces:
+        // Step 3: Get the edges of the next four pieces
         MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.PieceEdges]
         MOVUPS    XMM0, [RBX + RAX]
         MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.PieceEdges + 4]
@@ -1274,7 +1289,7 @@ asm
         MOVHLPS   XMM5, XMM3                    // Y1
 
 @Sort:
-        // Sort by Y
+        // Prepare the edges of the four pieces. Sort by Y.
         MOVAPS    XMM3, XMM5
         CMPLTPS   XMM3, XMM2
         MOVAPS    XMM1, XMM2
@@ -1328,6 +1343,7 @@ asm
         MOVAPS    XMM7, [RCX + R12 + TVPR3Buffer.PieceRows]
 
 @Rows:
+        // Calculate one row of each piece. XMM7 = Rows
         MOVAPS    XMM0, XMM7
         MOVAPS    XMM1, XMM7
         ADDPS     XMM1, [RCX].TVPR3Buffer.One
@@ -1393,6 +1409,7 @@ asm
         JNZ       @Wide
 
 @Transpose:
+        // Four values per piece. PieceSlots is the place in the original order.
         MOVDQA    [RCX].TVPR3Buffer.Index, XMM7
         MOVAPS    XMM3, XMM2
         UNPCKLPS  XMM3, XMM0
@@ -1427,11 +1444,12 @@ asm
         JB        @Pieces
 
 @Write:
-        // Add the values in the original order, the rounding depends on it
+        // Step 4: Add the values in the original order, the rounding depends on it
         MOV       RSI, [RCX].TVPR3Buffer.BandValues
         MOV       RDI, [RCX].TVPR3Buffer.BandMap
         XOR       R12D, R12D
 @WritePiece:
+        // Max three pixels. Position and 3 = offset of the last value, for the map.
         MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.Positions]
         TEST      EAX, EAX
         JS        @WriteWide
@@ -1451,6 +1469,7 @@ asm
         CMP       R12D, R9D
         JB        @WritePiece
 
+        // More rows of a flat edge?
         MOV       EAX, [RCX].TVPR3Buffer.Long
         SUB       EAX, 16
         JG        @NextRows
@@ -1460,6 +1479,7 @@ asm
         CMP       [RCX].TVPR3Buffer.Long, 0
         JNE       @NextLane
 @Next:
+        // Continue with the next edge of this group or with the next group
         TEST      R8D, R8D
         JZ        @Done
         CMP       EDX, 16
@@ -1467,6 +1487,7 @@ asm
         JMP       @Group
 
 @NextRows:
+        // Next four rows of a flat edge
         MOV       [RCX].TVPR3Buffer.Long, EAX
         CMP       R9D, EAX
         CMOVG     R9D, EAX
@@ -1478,6 +1499,7 @@ asm
         JMP       @Rows
 
 @SkipGroup:
+        // Nothing to add for these four edges
         ADD       R10D, 32
         SUB       R8D, 4
         JG        @Group
@@ -1512,8 +1534,8 @@ asm
         JMP       @Loaded
 
 @Wide:
-        // XMM5 = Pieces with more than two pixels, the others keep their values. The
-        // first pixel is a triangle.
+        // More than two pixels. XMM5 = Mask of these pieces, the others keep their values.
+        // The first pixel is a triangle.
         ADDPS     XMM3, [RCX].TVPR3Buffer.One
         SUBPS     XMM3, [RCX].TVPR3Buffer.Xl   // F
         MOVDQA    [RCX].TVPR3Buffer.Index, XMM7
@@ -1565,6 +1587,7 @@ asm
         JZ        @Transpose
         XOR       EDX, EDX
 @StoreWide:
+        // More than three pixels: @WriteWide also needs the last pixel and the slope
         LEA       EAX, [R12D + EDX]
         MOV       EAX, DWORD PTR [RCX + RAX + TVPR3Buffer.PieceSlots]
         MOVSS     XMM3, DWORD PTR [RCX + RDX + TVPR3Buffer.LastPixel]
@@ -1577,6 +1600,8 @@ asm
         JMP       @Transpose
 
 @WriteWide:
+        // More than three pixels. Two values at the start, two at the end, and Slope for all
+        // pixels between them.
         AND       EAX, $7FFFFFFF
         SHR       EAX, 2
         MOV       EDX, DWORD PTR [RCX + R12 + TVPR3Buffer.LastPixels]
@@ -1590,20 +1615,34 @@ asm
         ADDPS     XMM0, XMM1
         MOVQ      [RSI + RDX * 4], XMM0
         MOVSS     XMM2, DWORD PTR [RCX + R12 + TVPR3Buffer.Slopes]
-        ADD       EAX, 2
+        SHUFPS    XMM2, XMM2, 0
+        ADD       EAX, 6
+        CMP       EAX, EDX
+        JGE       @MiddleLast
 @Middle:
-        MOVSS     XMM0, DWORD PTR [RSI + RAX * 4]
-        ADDSS     XMM0, XMM2
-        MOVSS     DWORD PTR [RSI + RAX * 4], XMM0
-        INC       EAX
+        // Four pixels at a time
+        MOVUPS    XMM0, [RSI + RAX * 4 - 16]
+        ADDPS     XMM0, XMM2
+        MOVUPS    [RSI + RAX * 4 - 16], XMM0
+        ADD       EAX, 4
         CMP       EAX, EDX
         JL        @Middle
+@MiddleLast:
+        // One to four pixels, zero is added to the others
+        SUB       EAX, EDX
+        MOVUPS    XMM1, [RCX + RAX * 4 + TVPR3Buffer.MiddleMask]
+        ADD       EAX, EDX
+        ANDPS     XMM1, XMM2
+        MOVUPS    XMM0, [RSI + RAX * 4 - 16]
+        ADDPS     XMM0, XMM1
+        MOVUPS    [RSI + RAX * 4 - 16], XMM0
         INC       EDX
         SHR       EDX, BlockShift
         MOV       EAX, DWORD PTR [RCX + R12 + TVPR3Buffer.Positions]
         AND       EAX, $7FFFFFFF
         SHR       EAX, 2 + BlockShift
 @Mark:
+        // Mark all blocks from the first to the last pixel
         MOV       BYTE PTR [RDI + RAX], 1
         INC       EAX
         CMP       EAX, EDX
@@ -1635,18 +1674,20 @@ asm
         JL        @Few
 
 @Group:
-        // Four edges at once. First as if they were inside a single pixel, like most edges
-        // of small text.
+        // Step 1: Four edges at once, as if they were inside a single pixel, like most edges
+        // of small text
         XOR       EDX, EDX                      // First edge
         MOV       EAX, EBP
         CMP       ECX, 4
         JL        @Tail
 @Load:
+        // Five points are four edges, the end of an edge is the start of the next one
         MOVUPS    XMM0, [EAX]
         MOVUPS    XMM1, [EAX + 16]
         MOVUPS    XMM2, [EAX + 8]
         MOVUPS    XMM3, [EAX + 24]
 @Loaded:
+        // Relative to the polygon. XMM0, XMM4, XMM2, XMM5 <- X0, Y0, X1, Y1 of the four edges
         SUBPS     XMM0, [EBX].TVPR3Buffer.Origin
         SUBPS     XMM1, [EBX].TVPR3Buffer.Origin
         SUBPS     XMM2, [EBX].TVPR3Buffer.Origin
@@ -1672,6 +1713,7 @@ asm
         TEST      EAX, EAX
         JZ        @SkipGroup                    // All horizontal or in another band
 
+        // Values of a single pixel: D - M and M
         CVTTPS2DQ XMM1, XMM0                    // Column
         CVTTPS2DQ XMM3, XMM2
         PCMPEQD   XMM3, XMM1
@@ -1724,8 +1766,9 @@ asm
         MOVDQA    [EBX].TVPR3Buffer.OtherCounts, XMM3 // * 4, without those inside a single pixel
 
 @Lane:
-        // Always store the values and four pieces, the next edge overwrites what is too
-        // much. No other jumps, so it doesn't matter how the edges are mixed.
+        // Step 2: Put the pieces of one edge into the list. Always store the values and four
+        // pieces, the next edge overwrites what is too much. No other jumps, so it doesn't
+        // matter how the edges are mixed.
         MOV       EAX, DWORD PTR [EBX + EDX + TVPR3Buffer.OtherCounts]
         CMP       EAX, [EBX].TVPR3Buffer.MaxCount
         JG        @Long
@@ -1747,6 +1790,7 @@ asm
         ADD       EDI, EAX
         ADD       ESI, DWORD PTR [EBX + EDX + TVPR3Buffer.PieceCounts]
 @NextLane:
+        // Next edge. Calculate the list when it's full or there are no more edges.
         ADD       EBP, 8
         ADD       EDX, 4
         DEC       ECX
@@ -1757,6 +1801,7 @@ asm
         JB        @Group
 
 @Calculate:
+        // Calculate all pieces in the list and add them to the band
         MOV       [EBX].TVPR3Buffer.Lane, EDX
         TEST      ESI, ESI
         JZ        @Next
@@ -1855,6 +1900,7 @@ asm
         MOVAPS    [EBX].TVPR3Buffer.InvK, XMM1
 
 @Steep:
+        // Steep edge, max two pixels per row. Four rows at once, added directly to the band.
         MOVAPS    XMM0, XMM7
         MOVAPS    XMM1, XMM7
         ADDPS     XMM1, [EBX].TVPR3Buffer.One
@@ -1910,6 +1956,7 @@ asm
         MOVLHPS   XMM3, XMM1                    // Row 2
         MOVHLPS   XMM1, XMM2                    // Row 3
 
+        // Add the rows and mark the blocks. The bytes of the mask are 0 below the edge.
         MOV       EAX, DWORD PTR [EBX + TVPR3Buffer.Column + 0]
         MOVUPS    XMM2, [ESI + EAX * 4]
         ADDPS     XMM2, XMM0
@@ -1969,7 +2016,8 @@ asm
         JMP       @LongDone
 
 @Column:
-        // There's no second pixel. EDX = Column, XMM6 = Column
+        // Steep edge inside one column of pixels, there's no second pixel.
+        // EDX = Column, XMM6 = Column
         CVTSI2SS  XMM6, EDX
         SHUFPS    XMM6, XMM6, 0
         LEA       ESI, [ESI + EDX * 4]
@@ -1979,6 +2027,7 @@ asm
         SHR       EAX, BlockShift
         SHR       EDX, BlockShift
 @MarkColumn:
+        // Mark the blocks of all rows
         MOV       BYTE PTR [EDI + EDX], 1
         MOV       BYTE PTR [EDI + EAX], 1
         ADD       EDI, [EBX].TVPR3Buffer.MapStride
@@ -1986,6 +2035,7 @@ asm
         JNZ       @MarkColumn
         MOV       EAX, [EBX].TVPR3Buffer.Stride
 @ColumnLoop:
+        // Four rows at once, two values per row
         MOVAPS    XMM0, XMM7
         MOVAPS    XMM1, XMM7
         ADDPS     XMM1, [EBX].TVPR3Buffer.One
@@ -2026,6 +2076,7 @@ asm
         JB        @ColumnLoop
 
 @LongDone:
+        // The list is empty, continue with the next edge
         XOR       ESI, ESI
         XOR       EDI, EDI
         MOV       ECX, [EBX].TVPR3Buffer.SaveCount
@@ -2033,6 +2084,7 @@ asm
         JMP       @NextLane
 
 @LongFlat:
+        // Flat edge, each row is a piece. Four rows at a time, the next ones in @NextRows.
         MOV       [EBX].TVPR3Buffer.SaveP, EBP
         MOV       [EBX].TVPR3Buffer.SaveCount, ECX
         MOV       [EBX].TVPR3Buffer.Long, EAX
@@ -2053,6 +2105,7 @@ asm
         JMP       @Sort
 
 @Pieces:
+        // Step 3: Get the edges of the next four pieces
         MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.PieceEdges]
         MOVUPS    XMM0, [EAX]
         MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.PieceEdges + 4]
@@ -2079,7 +2132,7 @@ asm
         MOVHLPS   XMM5, XMM3                    // Y1
 
 @Sort:
-        // Sort by Y
+        // Prepare the edges of the four pieces. Sort by Y.
         MOVAPS    XMM3, XMM5
         CMPLTPS   XMM3, XMM2
         MOVAPS    XMM1, XMM2
@@ -2133,6 +2186,7 @@ asm
         MOVAPS    XMM7, [EBX + EBP + TVPR3Buffer.PieceRows]
 
 @Rows:
+        // Calculate one row of each piece. XMM7 = Rows
         MOVAPS    XMM0, XMM7
         MOVAPS    XMM1, XMM7
         ADDPS     XMM1, [EBX].TVPR3Buffer.One
@@ -2198,6 +2252,7 @@ asm
         JNZ       @Wide
 
 @Transpose:
+        // Four values per piece. PieceSlots is the place in the original order.
         MOVDQA    [EBX].TVPR3Buffer.Index, XMM7
         MOVAPS    XMM3, XMM2
         UNPCKLPS  XMM3, XMM0
@@ -2232,11 +2287,12 @@ asm
         JB        @Pieces
 
 @Write:
-        // Add the values in the original order, the rounding depends on it
+        // Step 4: Add the values in the original order, the rounding depends on it
         MOV       EDI, [EBX].TVPR3Buffer.BandValues
         MOV       ECX, [EBX].TVPR3Buffer.BandMap
         XOR       EBP, EBP
 @WritePiece:
+        // Max three pixels. Position and 3 = offset of the last value, for the map.
         MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.Positions]
         TEST      EAX, EAX
         JS        @WriteWide
@@ -2256,6 +2312,7 @@ asm
         CMP       EBP, ESI
         JB        @WritePiece
 
+        // More rows of a flat edge?
         MOV       EAX, [EBX].TVPR3Buffer.Long
         SUB       EAX, 16
         JG        @NextRows
@@ -2267,6 +2324,7 @@ asm
         CMP       [EBX].TVPR3Buffer.Long, 0
         JNE       @NextLane
 @Next:
+        // Continue with the next edge of this group or with the next group
         TEST      ECX, ECX
         JZ        @Done
         CMP       EDX, 16
@@ -2274,6 +2332,7 @@ asm
         JMP       @Group
 
 @NextRows:
+        // Next four rows of a flat edge
         MOV       [EBX].TVPR3Buffer.Long, EAX
         CMP       ESI, EAX
         CMOVG     ESI, EAX
@@ -2285,6 +2344,7 @@ asm
         JMP       @Rows
 
 @SkipGroup:
+        // Nothing to add for these four edges
         ADD       EBP, 32
         SUB       ECX, 4
         JG        @Group
@@ -2319,8 +2379,8 @@ asm
         JMP       @Loaded
 
 @Wide:
-        // XMM5 = Pieces with more than two pixels, the others keep their values. The
-        // first pixel is a triangle.
+        // More than two pixels. XMM5 = Mask of these pieces, the others keep their values.
+        // The first pixel is a triangle.
         ADDPS     XMM3, [EBX].TVPR3Buffer.One
         SUBPS     XMM3, [EBX].TVPR3Buffer.Xl   // F
         MOVDQA    [EBX].TVPR3Buffer.Index, XMM7
@@ -2372,6 +2432,7 @@ asm
         JZ        @Transpose
         XOR       EDX, EDX
 @StoreWide:
+        // More than three pixels: @WriteWide also needs the last pixel and the slope
         LEA       EAX, [EBP + EDX]
         MOV       EAX, DWORD PTR [EBX + EAX + TVPR3Buffer.PieceSlots]
         MOVSS     XMM3, DWORD PTR [EBX + EDX + TVPR3Buffer.LastPixel]
@@ -2384,6 +2445,8 @@ asm
         JMP       @Transpose
 
 @WriteWide:
+        // More than three pixels. Two values at the start, two at the end, and Slope for all
+        // pixels between them.
         AND       EAX, $7FFFFFFF
         SHR       EAX, 2
         MOV       EDX, DWORD PTR [EBX + EBP + TVPR3Buffer.LastPixels]
@@ -2397,20 +2460,34 @@ asm
         ADDPS     XMM0, XMM1
         MOVQ      [EDI + EDX * 4], XMM0
         MOVSS     XMM2, DWORD PTR [EBX + EBP + TVPR3Buffer.Slopes]
-        ADD       EAX, 2
+        SHUFPS    XMM2, XMM2, 0
+        ADD       EAX, 6
+        CMP       EAX, EDX
+        JGE       @MiddleLast
 @Middle:
-        MOVSS     XMM0, DWORD PTR [EDI + EAX * 4]
-        ADDSS     XMM0, XMM2
-        MOVSS     DWORD PTR [EDI + EAX * 4], XMM0
-        INC       EAX
+        // Four pixels at a time
+        MOVUPS    XMM0, [EDI + EAX * 4 - 16]
+        ADDPS     XMM0, XMM2
+        MOVUPS    [EDI + EAX * 4 - 16], XMM0
+        ADD       EAX, 4
         CMP       EAX, EDX
         JL        @Middle
+@MiddleLast:
+        // One to four pixels, zero is added to the others
+        SUB       EAX, EDX
+        MOVUPS    XMM1, [EBX + EAX * 4 + TVPR3Buffer.MiddleMask]
+        ADD       EAX, EDX
+        ANDPS     XMM1, XMM2
+        MOVUPS    XMM0, [EDI + EAX * 4 - 16]
+        ADDPS     XMM0, XMM1
+        MOVUPS    [EDI + EAX * 4 - 16], XMM0
         INC       EDX
         SHR       EDX, BlockShift
         MOV       EAX, DWORD PTR [EBX + EBP + TVPR3Buffer.Positions]
         AND       EAX, $7FFFFFFF
         SHR       EAX, 2 + BlockShift
 @Mark:
+        // Mark all blocks from the first to the last pixel
         MOV       BYTE PTR [ECX + EAX], 1
         INC       EAX
         CMP       EAX, EDX
@@ -3545,6 +3622,7 @@ begin
     FBuffer.SlotRamp[i] := i * 4;
     FBuffer.UnusedSlots[i] := (MaxPieces + 20) * 4;
     FBuffer.AbsMask[i] := $7FFFFFFF;
+    FBuffer.MiddleMask[i] := $FFFFFFFF;
   end;
 end;
 
