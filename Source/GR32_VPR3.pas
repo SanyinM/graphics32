@@ -249,7 +249,7 @@ type
     FPadding: array[0..CacheLineSize - 1] of Byte; // False sharing
 {$HINTS ON}
     procedure ClearBuffers;
-    procedure SetupBand(const Polygon: TVPR3Polygon; Row, RowCount: Integer);
+    procedure SetupBand(const Polygon: TVPR3Polygon; Row, RowCount, Block, Width: Integer);
     procedure AddContours(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; Top, Bottom: Single);
     procedure RenderBand(const Polygon: TVPR3Polygon; RowCount: Integer; const RenderSpan: TRenderSpanProc; Data: Pointer;
       const RenderSpans: TVPR3SpansProc);
@@ -312,6 +312,9 @@ const
   // Render the spans if there are more than this. The values should fit in the L1 cache.
   MaxValues = 4096;
   MaxSpans = 512;
+  // Polygons with a few points, and at least this wide: Only the columns with edges in a band
+  MaxNarrowPoints = 16;
+  MinNarrowWidth = 256;
   // Pixels below this are cut off at the ends of a span. Alpha would be 0 anyway.
   MinCoverage = 1 / 1024;
 
@@ -3700,11 +3703,100 @@ begin
   FSpans := PVPR3Span(PByte(FRuns) + ((Blocks + 2) and (not 1)) * SizeOf(Integer));
 end;
 
-procedure TVPR3Rasterizer.SetupBand(const Polygon: TVPR3Polygon; Row, RowCount: Integer);
+// The blocks touched by the edges in rows Top..Bottom-1 of the bitmap. An edge of a wide
+// polygon, e.g. a line, is often in only a few of them.
+procedure GetBandBlocks(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; Top, Bottom: Single;
+  out First, Last: Integer);
+const
+  // Nearly horizontal edges can have large rounding errors, use the whole edge
+  MaxSlope = 64;
+  // The clipping can move even larger ones to the other side, use the whole polygon
+  MaxSize = 32768;
+var
+  i, j: Integer;
+  P: PFloatPoint;
+  X0, Y0, X1, Y1, K, X, MinX, MaxX: Single;
+begin
+  MinX := Polygon.Bounds.Right;
+  MaxX := Polygon.Bounds.Left;
+  P := @List.FPoints[Polygon.FirstPoint];
+  for i := Polygon.FirstContour to Polygon.FirstContour + Polygon.ContourCount - 1 do
+  begin
+    for j := 1 to List.FContours[i].EdgeCount do
+    begin
+      if (P.Y < PFloatPoint(P + 1).Y) then
+      begin
+        X0 := P.X;
+        Y0 := P.Y;
+        Inc(P);
+        X1 := P.X;
+        Y1 := P.Y;
+      end else
+      begin
+        X1 := P.X;
+        Y1 := P.Y;
+        Inc(P);
+        X0 := P.X;
+        Y0 := P.Y;
+      end;
+      if (Y0 >= Bottom) or (Y1 <= Top) or (Y0 = Y1) then
+        continue;
+
+      if (not (Abs(X1 - X0) < MaxSize)) or (not (Y1 - Y0 < MaxSize)) then
+      begin
+        First := 0;
+        Last := Polygon.Width shr BlockShift;
+        Exit;
+      end;
+
+      if ((Y0 < Top) or (Y1 > Bottom)) and (Abs(X1 - X0) < MaxSlope * (Y1 - Y0)) then
+      begin
+        K := (X1 - X0) / (Y1 - Y0);
+        X := X0;
+        if (Y1 > Bottom) then
+          X1 := X + (Bottom - Y0) * K;
+        if (Y0 < Top) then
+          X0 := X + (Top - Y0) * K;
+      end;
+      if (X0 > X1) then
+      begin
+        X := X0;
+        X0 := X1;
+        X1 := X;
+      end;
+      if (X0 < MinX) then
+        MinX := X0;
+      if (X1 > MaxX) then
+        MaxX := X1;
+    end;
+    Inc(P);
+  end;
+
+  // Edges outside are moved to the bounds
+  if (MinX < Polygon.Bounds.Left) then
+    MinX := Polygon.Bounds.Left;
+  if (MinX > Polygon.Bounds.Right) then
+    MinX := Polygon.Bounds.Right;
+  if (MaxX > Polygon.Bounds.Right) then
+    MaxX := Polygon.Bounds.Right;
+  if (MaxX < MinX) then
+    MaxX := MinX;
+
+  // One more on both sides: Rounding, the pixel after the edge, and AddEdges_SSE2 can write
+  // zeros up to three pixels from the edge
+  First := Truncate(MinX - Polygon.Left) shr BlockShift - 1;
+  if (First < 0) then
+    First := 0;
+  Last := Truncate(MaxX - Polygon.Left) shr BlockShift + 1;
+end;
+
+//------------------------------------------------------------------------------
+
+procedure TVPR3Rasterizer.SetupBand(const Polygon: TVPR3Polygon; Row, RowCount, Block, Width: Integer);
 var
   i: Integer;
 begin
-  Reserve(Polygon.Width, RowCount);
+  Reserve(Width, RowCount);
 
   FBuffer.Origin[0] := Polygon.Left;
   FBuffer.Origin[1] := Polygon.Top;
@@ -3718,10 +3810,10 @@ begin
     FBuffer.LastRow[i] := Row + RowCount;
     FBuffer.BlocksPerRow[i] := FBuffer.MapStride;
   end;
-  FBuffer.BandValues := FValues;
-  FBuffer.BandMap := FMap;
-  FBuffer.Values := FValues - Row * FBuffer.Stride;
-  FBuffer.Map := FMap - Row * FBuffer.MapStride;
+  FBuffer.BandValues := FValues - Block * (BlockSize * SizeOf(Single));
+  FBuffer.BandMap := FMap - Block;
+  FBuffer.Values := FBuffer.BandValues - Row * FBuffer.Stride;
+  FBuffer.Map := FBuffer.BandMap - Row * FBuffer.MapStride;
 end;
 
 //------------------------------------------------------------------------------
@@ -3941,8 +4033,9 @@ end;
 procedure TVPR3Rasterizer.RenderRows(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
   const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
 var
-  RowCount: Integer;
+  RowCount, First, Last: Integer;
   Completed: Boolean;
+  Band: TVPR3Polygon;
 begin
   // Called from RenderSpan? The buffers are in use
   if (FActive) then
@@ -3959,10 +4052,21 @@ begin
   Completed := False;
   FActive := True;
   try
-    SetupBand(Polygon, FirstY - Polygon.Top, RowCount);
-
-    AddContours(List, Polygon, FirstY - Polygon.Top, LastY + 1 - Polygon.Top);
-    RenderBand(Polygon, RowCount, RenderSpan, Data, RenderSpans);
+    if (Polygon.PointCount <= MaxNarrowPoints) and (Polygon.Width >= MinNarrowWidth) then
+    begin
+      GetBandBlocks(List, Polygon, FirstY, LastY + 1, First, Last);
+      Band := Polygon;
+      Inc(Band.Left, First * BlockSize);
+      Band.Width := Min(Polygon.Width, (Last + 1) * BlockSize) - First * BlockSize;
+      SetupBand(Polygon, FirstY - Polygon.Top, RowCount, First, Band.Width);
+      AddContours(List, Polygon, FirstY - Polygon.Top, LastY + 1 - Polygon.Top);
+      RenderBand(Band, RowCount, RenderSpan, Data, RenderSpans);
+    end else
+    begin
+      SetupBand(Polygon, FirstY - Polygon.Top, RowCount, 0, Polygon.Width);
+      AddContours(List, Polygon, FirstY - Polygon.Top, LastY + 1 - Polygon.Top);
+      RenderBand(Polygon, RowCount, RenderSpan, Data, RenderSpans);
+    end;
 
     Completed := True;
   finally
