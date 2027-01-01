@@ -83,6 +83,9 @@ uses
 
   6. The buffer is all zeros again, ready for the next band or polygon.
 
+  An upright rectangle with a solid color doesn't need the buffer, its spans are made
+  directly from the coordinates (RenderRect).
+
   The polygon isn't clipped. Edges outside the clip rect are moved to its border,
   only their height matters there (AddOutsideEdge).
 
@@ -131,6 +134,7 @@ type
     ContourCount: Integer;
     Clipped: Boolean;                   // Partly outside the clip rect
     Bounds: TFloatRect;                 // Clipped
+    RectDirection: Integer;             // Upright rectangle (same as Bounds): 1 or -1, otherwise 0
     ThinTop, ThinBottom: Integer;       // Rows with only two edges that are close together, see FindThinRows
     ThinLine: Integer;
     ThinScale: Single;                  // 0 = these rows are not treated differently, see SetThinScale
@@ -215,6 +219,8 @@ type
     procedure ClearBuffers;
     procedure SetupBand(const Polygon: TVPR3Polygon; Row, RowCount, Block, Width: Integer);
     procedure AddContours(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; Top, Bottom: Single);
+    procedure RenderRect(const Polygon: TVPR3Polygon; FirstRow, LastRow: Integer; Data: Pointer;
+      const RenderSpans: TVPR3SpansProc);
     procedure RenderPart(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
       const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
     procedure RenderThin(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
@@ -783,6 +789,22 @@ begin
   AddThinLine(Polygon, Edges, ColumnCount, (16 + 3 * (Max(Width0, Width1) + H + 2)) / (1 shl 24));
 end;
 
+// 0 = not an upright rectangle, otherwise the sign of the coverage
+function GetRectDirection(const P: TArrayOfFloatPoint): Integer;
+begin
+  Result := 0;
+  if (Length(P) <> 4) and ((Length(P) <> 5) or (P[4].X <> P[0].X) or (P[4].Y <> P[0].Y)) then
+    Exit;
+
+  if (P[0].X = P[1].X) and (P[1].Y = P[2].Y) and (P[2].X = P[3].X) and (P[3].Y = P[0].Y) then
+    Result := 1
+  else
+  if (P[0].Y = P[1].Y) and (P[1].X = P[2].X) and (P[2].Y = P[3].Y) and (P[3].X = P[0].X) then
+    Result := -1;
+  if ((P[2].X > P[0].X) <> (P[2].Y > P[0].Y)) then
+    Result := -Result;
+end;
+
 function TVPR3PolygonList.Add(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect;
   out Polygon: TVPR3Polygon; ScaleX: Single): Boolean;
 var
@@ -899,12 +921,16 @@ begin
   Polygon.Width := RoundUp(MaxX) - Polygon.Left;
   Polygon.Height := RoundUp(MaxY) - Polygon.Top;
 
+  Polygon.RectDirection := 0;
+  if (Length(Points) = 1) then
+    Polygon.RectDirection := GetRectDirection(Points[0]);
+
   Polygon.ThinTop := 0;
   Polygon.ThinBottom := 0;
   Polygon.ThinScale := 0;
   // Most polygons are too low
-  if (Polygon.Height >= ThinMinRows) and (Polygon.Height >= Polygon.PointCount) and (Polygon.ContourCount = 1) and
-    (Polygon.PointCount <= MaxThinPoints + 1) then
+  if (Polygon.RectDirection = 0) and (Polygon.Height >= ThinMinRows) and (Polygon.Height >= Polygon.PointCount) and
+    (Polygon.ContourCount = 1) and (Polygon.PointCount <= MaxThinPoints + 1) then
     FindThinRows(Polygon, ClipRect);
 
   Polygon.FirstRange := -1;
@@ -1303,6 +1329,78 @@ begin
   end;
 end;
 
+procedure AddSpan(var Span: PVPR3Span; X, Y, Count: Integer; Values: PSingle); {$IFDEF USEINLINING} inline; {$ENDIF}
+begin
+  Span.X := X;
+  Span.Y := Y;
+  Span.Count := Count;
+  Span.Values := Values;
+  Inc(Span);
+end;
+
+// Each row is a pixel with the left edge, a solid span, and a pixel with the right edge.
+// Only the first and the last row can have other values than the rest.
+procedure TVPR3Rasterizer.RenderRect(const Polygon: TVPR3Polygon; FirstRow, LastRow: Integer; Data: Pointer;
+  const RenderSpans: TVPR3SpansProc);
+var
+  Row, Y, First, Last: Integer;
+  Top, Bottom, Left, Right, Y0, Y1, D, LastD, RightD: Single;
+  Values: PSingle;
+  Span: PVPR3Span;
+begin
+  Reserve(Polygon.Width, 1);
+  Top := Polygon.Bounds.Top - Polygon.Top;
+  Bottom := Polygon.Bounds.Bottom - Polygon.Top;
+  Left := Polygon.Bounds.Left - Polygon.Left;
+  Right := Polygon.Bounds.Right - Polygon.Left;
+  First := Ord(Left > 0);               // Solid from First to Last - 1
+  Last := Truncate(Right);
+
+  LastD := 0;
+  Values := PSingle(FRow) - 4;
+  Span := FSpans;
+  for Row := FirstRow to LastRow do
+  begin
+    Y0 := Row;
+    if (Y0 < Top) then
+      Y0 := Top;
+    Y1 := Row + 1;
+    if (Y1 > Bottom) then
+      Y1 := Bottom;
+    D := Y1 - Y0;                       // Height in the row
+    if (Polygon.RectDirection < 0) then
+      D := -D;
+
+    if (D <> LastD) or (Row = FirstRow) then
+    begin
+      LastD := D;
+      Inc(Values, 4);
+      // Same order as AddEdges and SumBlocks, for the same rounding
+      RightD := 1 - (Right - Last);
+      RightD := D * RightD;
+      Values[0] := D * (1 - Left);
+      Values[1] := Values[0] + D * Left;
+      Values[2] := Values[1] - RightD;
+      if (Last = 0) then
+        Values[0] := Values[0] - RightD; // Both edges in the same pixel
+      Values[3] := 0;
+    end;
+
+    Y := Polygon.Top + Row;
+    if (First > 0) then
+      AddSpan(Span, Polygon.Left, Y, 1, Values);
+    if (Last > First) then
+      AddSpan(Span, Polygon.Left + First, Y, First - Last, @Values[1]);
+    if (Last >= First) and (Last < Polygon.Width) then
+      AddSpan(Span, Polygon.Left + Last, Y, 1, @Values[2]);
+  end;
+
+  RenderSpans(Data, FSpans, (PByte(Span) - PByte(FSpans)) div SizeOf(TVPR3Span), FRow,
+    (PByte(Values) - PByte(FRow)) div SizeOf(Single) + 4);
+end;
+
+//------------------------------------------------------------------------------
+
 procedure TVPR3Rasterizer.RenderBand(const Polygon: TVPR3Polygon; RowCount: Integer;
   const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
 var
@@ -1470,6 +1568,11 @@ begin
   Completed := False;
   FActive := True;
   try
+    if (Polygon.RectDirection <> 0) and (Assigned(RenderSpans)) then
+    begin
+      RenderRect(Polygon, FirstY - Polygon.Top, LastY - Polygon.Top, Data, RenderSpans);
+      FirstY := LastY + 1;
+    end else
     // Up to three parts if there are thin rows
     if (HasThinRows(Polygon, RenderSpans)) and (FirstY < Polygon.ThinBottom) and (LastY >= Polygon.ThinTop) then
     begin

@@ -94,6 +94,14 @@ A long diagonal line is as wide as its bounding box, but inside a band it only t
 
 Other polygons use the whole width. With more points, e.g. rings, it takes longer to find the columns than it saves.
 
+### Rectangles
+
+An upright rectangle doesn't need the edges, the buffer or the map. Each row is a pixel with the left edge, a solid span, and a pixel with the right edge. Only the first and the last row can have other values than the rest. `RenderRect` makes these spans directly from the coordinates, for a polygon that is a single rectangle with a solid color. This includes horizontal and vertical lines.
+
+Fillers, `cmMerge`, the LCD renderers, rotated rectangles and polygons with more than one contour, e.g. frames, are rendered as usual.
+
+> **Note:** Alpha is the same as usual, except for very rare differences of one level. But the spans start and end at other pixels. If `BlendLine` doesn't round all pixels of a span like `BlendMems`, the pixels next to the left and right edge can differ by one level.
+
 ### Thin lines
 
 In most rows of a line there are only two edges, the left and the right side. Then the coverage can be calculated directly, without the buffer and the map. For each pixel `ThinRows` calculates the area between the two edges, up to the right side of the pixel. The difference to the previous pixel is the coverage. It does four rows at once, one column of pixels after the other.
@@ -155,11 +163,14 @@ TPolygonRenderer32VPR3.PolyPolygonFS
 ├─ TVPR3PolygonList.Add
 │  ├─ CopyContour               copy the points, get the bounds of the contour
 │  ├─ CopyNeeded                if the contour is partly outside the clip rect
+│  ├─ GetRectDirection          is it an upright rectangle?
 │  ├─ FindThinRows              rows of a line with only two edges
 │  └─ AddRanges                 if a contour is higher than 32 rows
 │     └─ CalcRanges             top and bottom of every 16 edges
 └─ TVPR3Rasterizer.RenderPolygon
    └─ RenderRows                for each band
+      ├─ RenderRect             upright rectangles with a solid color
+      │  └─ RenderSpans         all rows at once
       ├─ RenderThin             thin lines with a solid color
       │  ├─ ThinRows            coverage of four rows at once
       │  ├─ RenderSpans         all rows at once
