@@ -537,7 +537,7 @@ var
 //------------------------------------------------------------------------------
 const
   // Size of the weight buffer, in addition to one byte per value in the span
-  LCDWeightPadding = 12;
+  LCDWeightPadding = 13;
 
 // Returns the rect to clip the polygon with. The polygon and the returned rect are
 // scaled by 3 horizontally. Pixels outside ClipLeft..ClipRight-1 must not be drawn.
@@ -3738,8 +3738,9 @@ begin
   Inc(X, Skip);
   Count := Min(Count - Skip, ClipRight - X);
 
+  // + 1: The LCD filter in MakeAlpha returns the values one sub-pixel late
   if (Count > 0) then
-    CombineLineLCD(@AlphaValues[PADDING - Offset + Skip * 3], PColor32Array(@Dst[X]), Color, Count);
+    CombineLineLCD(@AlphaValues[PADDING - Offset + 1 + Skip * 3], PColor32Array(@Dst[X]), Color, Count);
 end;
 
 
