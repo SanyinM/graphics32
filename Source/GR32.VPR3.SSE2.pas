@@ -59,6 +59,7 @@ procedure SumBlocks_SSE2(Src, Dst: PSingleArray; Map: PByte; Count: Integer; Sum
 function FindRuns_SSE2(Map: PByte; Count: Integer; Runs: PInteger): PInteger;
 function SolidWinding_SSE2(Value: Single): Integer;
 function CopyNeeded_SSE2(Src, Dst: PFloatPoint; Count: Integer; const Bounds: TFloatRect): PFloatPoint;
+procedure ThinRows_SSE2(Thin: PVPR3Thin; Dst: PSingle);
 
 {$ifend}
 
@@ -2479,6 +2480,314 @@ asm
         POP       EBX
 {$ifend}
 end;
+
+
+//------------------------------------------------------------------------------
+//
+//      ThinRows
+//
+//------------------------------------------------------------------------------
+// Four rows at once, one column of pixels after the other: The area between the edges up to the
+// right side of the pixels, the differences are the coverage. All rows have Line.Columns values.
+//
+// The coverage isn't exactly the same as with AddEdges, but the ends of the edges have the same
+// rounding errors, and there is a limit for all other differences. If Scale * coverage is so close
+// to the middle between two integers that the limit matters, the row is marked as uncertain.
+const
+  ThinEdgeSize = SizeOf(TVPR3ThinEdge);
+
+procedure ThinRows_SSE2(Thin: PVPR3Thin; Dst: PSingle);
+{$if defined(TARGET_x64)}
+asm
+        // RCX = Thin, RDX = Dst
+        .SAVENV XMM6
+        .SAVENV XMM7
+@Rows:
+        // Both ends of the edges, same as in AddEdges. First the right edge.
+        XORPS     XMM7, XMM7                    // XMM7 <- Errors of flat edges
+        MOV       R9D, ThinEdgeSize
+@Edge:
+        MOVAPS    XMM0, [RCX].TVPR3Thin.Rows
+        MOVAPS    XMM1, XMM0
+        ADDPS     XMM1, [RCX].TVPR3Thin.One
+        SUBPS     XMM0, [RCX + R9 + TVPR3Thin.Line.EdgeL.Y0]
+        SUBPS     XMM1, [RCX + R9 + TVPR3Thin.Line.EdgeL.Y0]
+        MULPS     XMM0, [RCX + R9 + TVPR3Thin.Line.EdgeL.K]
+        MULPS     XMM1, [RCX + R9 + TVPR3Thin.Line.EdgeL.K]
+        ADDPS     XMM0, [RCX + R9 + TVPR3Thin.Line.EdgeL.X0]
+        ADDPS     XMM1, [RCX + R9 + TVPR3Thin.Line.EdgeL.X0]
+        MOVAPS    XMM2, XMM0
+        MINPS     XMM2, XMM1                    // XMM2 <- Left end
+        MAXPS     XMM1, XMM0                    // XMM1 <- Right end
+        MOVAPS    [RCX + R9 + TVPR3Thin.Line.EdgeL.Right], XMM1
+        MOVAPS    XMM3, XMM1
+        SUBPS     XMM3, XMM2
+        MOVAPS    [RCX + R9 + TVPR3Thin.Line.EdgeL.Width], XMM3
+        // Area to the left of the right end, for steep edges with the same rounding as in AddEdges
+        MOVAPS    XMM0, XMM1
+        ADDPS     XMM0, XMM2
+        MULPS     XMM0, [RCX].TVPR3Thin.Half
+        SUBPS     XMM1, XMM0
+        ANDPS     XMM1, [RCX + R9 + TVPR3Thin.Line.EdgeL.SteepMask]
+        ADDPS     XMM1, [RCX + R9 + TVPR3Thin.Line.EdgeL.FlatHeight]
+        MOVAPS    [RCX + R9 + TVPR3Thin.Line.EdgeL.Height], XMM1
+        // Flat edges: Rounding errors of the ends make the width different from K. In the middle
+        // between both ends only half of it is left.
+        SUBPS     XMM3, [RCX + R9 + TVPR3Thin.Line.EdgeL.AbsK]
+        MULPS     XMM3, [RCX + R9 + TVPR3Thin.Line.EdgeL.Flat]
+        MOVAPS    [RCX + R9 + TVPR3Thin.Line.EdgeL.Shift], XMM3
+        ANDPS     XMM3, [RCX].TVPR3Thin.AbsMask
+        MULPS     XMM3, [RCX + R9 + TVPR3Thin.Line.EdgeL.ErrorK]
+        ADDPS     XMM7, XMM3
+        SUB       R9D, ThinEdgeSize
+        JNS       @Edge
+
+        ADDPS     XMM7, [RCX].TVPR3Thin.Line.Error
+        MULPS     XMM7, [RCX].TVPR3Thin.Scale
+        MOVAPS    [RCX].TVPR3Thin.Limit, XMM7
+        CVTTPS2DQ XMM0, XMM2                    // The left edge starts in the first pixel
+        MOV       R9, [RCX].TVPR3Thin.Index
+        MOVDQA    [RCX + R9 + TVPR3Thin.Start], XMM0
+        CVTDQ2PS  XMM0, XMM0
+        // Distances to the right ends
+        MOVAPS    XMM6, [RCX].TVPR3Thin.Line.EdgeL.Right
+        SUBPS     XMM6, XMM0
+        SUBPS     XMM6, [RCX].TVPR3Thin.Line.EdgeL.Shift
+        MOVAPS    XMM5, [RCX].TVPR3Thin.Line.EdgeR.Right
+        SUBPS     XMM5, XMM0
+        SUBPS     XMM5, [RCX].TVPR3Thin.Line.EdgeR.Shift
+        XORPS     XMM4, XMM4
+        SUBPS     XMM4, [RCX].TVPR3Thin.Line.EdgeL.Height // XMM4 <- Area of the previous pixels
+        XORPS     XMM7, XMM7
+        XOR       R8D, R8D
+@Column:
+        // One pixel of each row. Area to the right of an edge, up to the right side of the pixel:
+        // Height - V + Max(V, 0)^2 * HalfSlope, V = distance to the right end
+        SUBPS     XMM6, [RCX].TVPR3Thin.One
+        SUBPS     XMM5, [RCX].TVPR3Thin.One
+        XORPS     XMM0, XMM0
+        MAXPS     XMM0, XMM6
+        MULPS     XMM0, XMM0
+        MULPS     XMM0, [RCX].TVPR3Thin.Line.EdgeL.HalfSlope
+        SUBPS     XMM0, XMM6
+        XORPS     XMM2, XMM2
+        MAXPS     XMM2, XMM5
+        MULPS     XMM2, XMM2
+        MULPS     XMM2, [RCX].TVPR3Thin.Line.EdgeR.HalfSlope
+        SUBPS     XMM2, XMM5
+        ADDPS     XMM2, [RCX].TVPR3Thin.Line.EdgeR.Height
+        MOVAPS    XMM3, XMM5
+        CMPLTPS   XMM3, [RCX].TVPR3Thin.Line.EdgeR.Width
+        ANDPS     XMM2, XMM3                    // 0 before the right edge
+        SUBPS     XMM0, XMM2                    // Area between the edges
+        MOVAPS    XMM1, XMM0
+        SUBPS     XMM0, XMM4                    // Coverage
+        MOVAPS    XMM4, XMM1
+        MOVAPS    [RCX + R8 + TVPR3Thin.Columns], XMM0
+        MULPS     XMM0, [RCX].TVPR3Thin.Scale
+        CVTPS2DQ  XMM2, XMM0
+        CVTDQ2PS  XMM1, XMM2
+        SUBPS     XMM0, XMM1
+        ANDPS     XMM0, [RCX].TVPR3Thin.AbsMask
+        MAXPS     XMM7, XMM0                    // Largest distance to an integer
+        ADD       R8D, 16
+        CMP       R8D, [RCX].TVPR3Thin.Line.Columns
+        JB        @Column
+
+        // AddEdges could round to the other side
+        ADDPS     XMM7, [RCX].TVPR3Thin.Limit
+        CMPNLTPS  XMM7, [RCX].TVPR3Thin.Half
+        MOVAPS    [RCX + R9 + TVPR3Thin.Uncertain], XMM7
+        ADD       R9, 16
+        MOV       [RCX].TVPR3Thin.Index, R9
+
+        // Columns to rows
+        MOV       R10, [RCX].TVPR3Thin.Stride
+        XOR       R8D, R8D
+@Block:
+        MOVAPS    XMM0, [RCX + R8 + TVPR3Thin.Columns]
+        MOVAPS    XMM1, [RCX + R8 + TVPR3Thin.Columns + 16]
+        MOVAPS    XMM2, [RCX + R8 + TVPR3Thin.Columns + 32]
+        MOVAPS    XMM3, [RCX + R8 + TVPR3Thin.Columns + 48]
+        MOVAPS    XMM4, XMM0
+        MOVAPS    XMM5, XMM2
+        UNPCKLPS  XMM0, XMM1
+        UNPCKHPS  XMM4, XMM1
+        UNPCKLPS  XMM2, XMM3
+        UNPCKHPS  XMM5, XMM3
+        MOVAPS    XMM1, XMM0
+        MOVAPS    XMM3, XMM4
+        MOVLHPS   XMM0, XMM2
+        MOVHLPS   XMM2, XMM1
+        MOVLHPS   XMM4, XMM5
+        MOVHLPS   XMM5, XMM3
+        LEA       RAX, [RDX + R10]
+        MOVUPS    [RDX], XMM0
+        MOVUPS    [RAX], XMM2
+        MOVUPS    [RDX + R10 * 2], XMM4
+        MOVUPS    [RAX + R10 * 2], XMM5
+        ADD       RDX, 16
+        ADD       R8D, 64
+        CMP       R8D, [RCX].TVPR3Thin.Line.Columns
+        JB        @Block
+        // Already one row further
+        LEA       RDX, [RDX + R10 * 2]
+        ADD       RDX, R10
+
+        MOVAPS    XMM0, [RCX].TVPR3Thin.Rows
+        ADDPS     XMM0, [RCX].TVPR3Thin.Four
+        MOVAPS    [RCX].TVPR3Thin.Rows, XMM0
+        SUB       [RCX].TVPR3Thin.Count, 4
+        JG        @Rows
+end;
+{$else}
+asm
+        // EAX = Thin, EDX = Dst
+        PUSH      EBX
+        PUSH      ESI
+        PUSH      EDI
+@Rows:
+        // Both ends of the edges, same as in AddEdges. First the right edge.
+        XORPS     XMM7, XMM7                    // XMM7 <- Errors of flat edges
+        MOV       EBX, ThinEdgeSize
+@Edge:
+        MOVAPS    XMM0, [EAX].TVPR3Thin.Rows
+        MOVAPS    XMM1, XMM0
+        ADDPS     XMM1, [EAX].TVPR3Thin.One
+        SUBPS     XMM0, [EAX + EBX + TVPR3Thin.Line.EdgeL.Y0]
+        SUBPS     XMM1, [EAX + EBX + TVPR3Thin.Line.EdgeL.Y0]
+        MULPS     XMM0, [EAX + EBX + TVPR3Thin.Line.EdgeL.K]
+        MULPS     XMM1, [EAX + EBX + TVPR3Thin.Line.EdgeL.K]
+        ADDPS     XMM0, [EAX + EBX + TVPR3Thin.Line.EdgeL.X0]
+        ADDPS     XMM1, [EAX + EBX + TVPR3Thin.Line.EdgeL.X0]
+        MOVAPS    XMM2, XMM0
+        MINPS     XMM2, XMM1                    // XMM2 <- Left end
+        MAXPS     XMM1, XMM0                    // XMM1 <- Right end
+        MOVAPS    [EAX + EBX + TVPR3Thin.Line.EdgeL.Right], XMM1
+        MOVAPS    XMM3, XMM1
+        SUBPS     XMM3, XMM2
+        MOVAPS    [EAX + EBX + TVPR3Thin.Line.EdgeL.Width], XMM3
+        // Area to the left of the right end, for steep edges with the same rounding as in AddEdges
+        MOVAPS    XMM0, XMM1
+        ADDPS     XMM0, XMM2
+        MULPS     XMM0, [EAX].TVPR3Thin.Half
+        SUBPS     XMM1, XMM0
+        ANDPS     XMM1, [EAX + EBX + TVPR3Thin.Line.EdgeL.SteepMask]
+        ADDPS     XMM1, [EAX + EBX + TVPR3Thin.Line.EdgeL.FlatHeight]
+        MOVAPS    [EAX + EBX + TVPR3Thin.Line.EdgeL.Height], XMM1
+        // Flat edges: Rounding errors of the ends make the width different from K. In the middle
+        // between both ends only half of it is left.
+        SUBPS     XMM3, [EAX + EBX + TVPR3Thin.Line.EdgeL.AbsK]
+        MULPS     XMM3, [EAX + EBX + TVPR3Thin.Line.EdgeL.Flat]
+        MOVAPS    [EAX + EBX + TVPR3Thin.Line.EdgeL.Shift], XMM3
+        ANDPS     XMM3, [EAX].TVPR3Thin.AbsMask
+        MULPS     XMM3, [EAX + EBX + TVPR3Thin.Line.EdgeL.ErrorK]
+        ADDPS     XMM7, XMM3
+        SUB       EBX, ThinEdgeSize
+        JNS       @Edge
+
+        ADDPS     XMM7, [EAX].TVPR3Thin.Line.Error
+        MULPS     XMM7, [EAX].TVPR3Thin.Scale
+        MOVAPS    [EAX].TVPR3Thin.Limit, XMM7
+        CVTTPS2DQ XMM0, XMM2                    // The left edge starts in the first pixel
+        MOV       EBX, [EAX].TVPR3Thin.Index
+        MOVDQA    [EAX + EBX + TVPR3Thin.Start], XMM0
+        CVTDQ2PS  XMM0, XMM0
+        // Distances to the right ends
+        MOVAPS    XMM6, [EAX].TVPR3Thin.Line.EdgeL.Right
+        SUBPS     XMM6, XMM0
+        SUBPS     XMM6, [EAX].TVPR3Thin.Line.EdgeL.Shift
+        MOVAPS    XMM5, [EAX].TVPR3Thin.Line.EdgeR.Right
+        SUBPS     XMM5, XMM0
+        SUBPS     XMM5, [EAX].TVPR3Thin.Line.EdgeR.Shift
+        XORPS     XMM4, XMM4
+        SUBPS     XMM4, [EAX].TVPR3Thin.Line.EdgeL.Height // XMM4 <- Area of the previous pixels
+        XORPS     XMM7, XMM7
+        XOR       ECX, ECX
+@Column:
+        // One pixel of each row. Area to the right of an edge, up to the right side of the pixel:
+        // Height - V + Max(V, 0)^2 * HalfSlope, V = distance to the right end
+        SUBPS     XMM6, [EAX].TVPR3Thin.One
+        SUBPS     XMM5, [EAX].TVPR3Thin.One
+        XORPS     XMM0, XMM0
+        MAXPS     XMM0, XMM6
+        MULPS     XMM0, XMM0
+        MULPS     XMM0, [EAX].TVPR3Thin.Line.EdgeL.HalfSlope
+        SUBPS     XMM0, XMM6
+        XORPS     XMM2, XMM2
+        MAXPS     XMM2, XMM5
+        MULPS     XMM2, XMM2
+        MULPS     XMM2, [EAX].TVPR3Thin.Line.EdgeR.HalfSlope
+        SUBPS     XMM2, XMM5
+        ADDPS     XMM2, [EAX].TVPR3Thin.Line.EdgeR.Height
+        MOVAPS    XMM3, XMM5
+        CMPLTPS   XMM3, [EAX].TVPR3Thin.Line.EdgeR.Width
+        ANDPS     XMM2, XMM3                    // 0 before the right edge
+        SUBPS     XMM0, XMM2                    // Area between the edges
+        MOVAPS    XMM1, XMM0
+        SUBPS     XMM0, XMM4                    // Coverage
+        MOVAPS    XMM4, XMM1
+        MOVAPS    [EAX + ECX + TVPR3Thin.Columns], XMM0
+        MULPS     XMM0, [EAX].TVPR3Thin.Scale
+        CVTPS2DQ  XMM2, XMM0
+        CVTDQ2PS  XMM1, XMM2
+        SUBPS     XMM0, XMM1
+        ANDPS     XMM0, [EAX].TVPR3Thin.AbsMask
+        MAXPS     XMM7, XMM0                    // Largest distance to an integer
+        ADD       ECX, 16
+        CMP       ECX, [EAX].TVPR3Thin.Line.Columns
+        JB        @Column
+
+        // AddEdges could round to the other side
+        ADDPS     XMM7, [EAX].TVPR3Thin.Limit
+        CMPNLTPS  XMM7, [EAX].TVPR3Thin.Half
+        MOVAPS    [EAX + EBX + TVPR3Thin.Uncertain], XMM7
+        ADD       EBX, 16
+        MOV       [EAX].TVPR3Thin.Index, EBX
+
+        // Columns to rows
+        MOV       EDI, [EAX].TVPR3Thin.Stride
+        XOR       ECX, ECX
+@Block:
+        MOVAPS    XMM0, [EAX + ECX + TVPR3Thin.Columns]
+        MOVAPS    XMM1, [EAX + ECX + TVPR3Thin.Columns + 16]
+        MOVAPS    XMM2, [EAX + ECX + TVPR3Thin.Columns + 32]
+        MOVAPS    XMM3, [EAX + ECX + TVPR3Thin.Columns + 48]
+        MOVAPS    XMM4, XMM0
+        MOVAPS    XMM5, XMM2
+        UNPCKLPS  XMM0, XMM1
+        UNPCKHPS  XMM4, XMM1
+        UNPCKLPS  XMM2, XMM3
+        UNPCKHPS  XMM5, XMM3
+        MOVAPS    XMM1, XMM0
+        MOVAPS    XMM3, XMM4
+        MOVLHPS   XMM0, XMM2
+        MOVHLPS   XMM2, XMM1
+        MOVLHPS   XMM4, XMM5
+        MOVHLPS   XMM5, XMM3
+        LEA       ESI, [EDX + EDI]
+        MOVUPS    [EDX], XMM0
+        MOVUPS    [ESI], XMM2
+        MOVUPS    [EDX + EDI * 2], XMM4
+        MOVUPS    [ESI + EDI * 2], XMM5
+        ADD       EDX, 16
+        ADD       ECX, 64
+        CMP       ECX, [EAX].TVPR3Thin.Line.Columns
+        JB        @Block
+        // Already one row further
+        LEA       EDX, [EDX + EDI * 2]
+        ADD       EDX, EDI
+
+        MOVAPS    XMM0, [EAX].TVPR3Thin.Rows
+        ADDPS     XMM0, [EAX].TVPR3Thin.Four
+        MOVAPS    [EAX].TVPR3Thin.Rows, XMM0
+        SUB       [EAX].TVPR3Thin.Count, 4
+        JG        @Rows
+        POP       EDI
+        POP       ESI
+        POP       EBX
+end;
+{$ifend}
 
 {$ifend}
 

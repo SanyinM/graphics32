@@ -131,6 +131,9 @@ type
     ContourCount: Integer;
     Clipped: Boolean;                   // Partly outside the clip rect
     Bounds: TFloatRect;                 // Clipped
+    ThinTop, ThinBottom: Integer;       // Rows with only two edges that are close together, see FindThinRows
+    ThinLine: Integer;
+    ThinScale: Single;                  // 0 = these rows are not treated differently, see SetThinScale
     FirstRange: Integer;                // -1 = none, see AddRanges
   end;
 
@@ -152,7 +155,12 @@ type
     FContourCount: Integer;
     FRanges: array of TVPR3Range;
     FRangeCount: Integer;
+    FThinLines: array of TVPR3ThinLine;
+    FThinLineCount: Integer;
     procedure AddRanges(var Polygon: TVPR3Polygon);
+    procedure AddThinLine(var Polygon: TVPR3Polygon; const Edges: array of Integer; ColumnCount: Integer;
+      Error: Single);
+    procedure FindThinRows(var Polygon: TVPR3Polygon; const ClipRect: TFloatRect);
     procedure Grow(PointCount, ContourCount: Integer);
   public
     destructor Destroy; override;
@@ -186,6 +194,7 @@ type
   private
     FBuffer: PVPR3Buffer;
     FBufferMemory: Pointer;
+    FThin: PVPR3Thin;                   // Stored after FBuffer
     FValues: PByte;                     // All zero between calls
     FValuesMemory: Pointer;
     FValuesSize: NativeInt;
@@ -206,6 +215,10 @@ type
     procedure ClearBuffers;
     procedure SetupBand(const Polygon: TVPR3Polygon; Row, RowCount, Block, Width: Integer);
     procedure AddContours(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; Top, Bottom: Single);
+    procedure RenderPart(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
+      const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
+    procedure RenderThin(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
+      const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
     procedure RenderBand(const Polygon: TVPR3Polygon; RowCount: Integer; const RenderSpan: TRenderSpanProc; Data: Pointer;
       const RenderSpans: TVPR3SpansProc);
   public
@@ -233,6 +246,12 @@ type
 //------------------------------------------------------------------------------
 //------------------------------------------------------------------------------
 
+// Optional, allows faster rendering of thin lines. Scale: The coverage will be multiplied by this
+// and rounded, normally the alpha of the color. The result of the rounding is always the same as
+// without the faster way.
+procedure SetThinScale(var Polygon: TVPR3Polygon; Scale: Single);
+
+
 implementation
 
 uses
@@ -259,6 +278,11 @@ const
   // Render the spans if there are more than this. The values should fit in the L1 cache.
   MaxValues = 4096;
   MaxSpans = 512;
+  // See FindThinRows
+  MaxThinPoints = 40;
+  ThinMinRows = 24;
+  ThinMaxWidth = 48;
+  ThinMaxSlope = 16;
   // Polygons with a few points, and at least this wide: Only the columns with edges in a band
   MaxNarrowPoints = 16;
   MinNarrowWidth = 256;
@@ -302,6 +326,11 @@ var
   // Copy a contour without the points that are not needed. Src = Dst is ok.
   // Count: Number of edges. Returns the last point written.
   CopyNeeded: function(Src, Dst: PFloatPoint; Count: Integer; const Bounds: TFloatRect): PFloatPoint;
+
+  // Coverage of rows with two edges. nil if there is no fast version: Then these rows are not
+  // treated differently.
+  // Define VPR3_OMIT_THIN_LINES to disable it.
+  ThinRows: procedure(Thin: PVPR3Thin; Dst: PSingle);
 
 
 //------------------------------------------------------------------------------
@@ -477,6 +506,7 @@ begin
   FPointCount := 0;
   FContourCount := 0;
   FRangeCount := 0;
+  FThinLineCount := 0;
 
   // Don't hold on to too much memory
   if (FPointCapacity > MaxMemorySize div SizeOf(TFloatPoint)) then
@@ -485,6 +515,7 @@ begin
     FPoints := nil;
     FPointCapacity := 0;
     FRanges := nil;
+    FThinLines := nil;
   end;
 end;
 
@@ -494,6 +525,8 @@ begin
   FContourCount := Polygon.FirstContour;
   if (Polygon.FirstRange >= 0) then
     FRangeCount := Polygon.FirstRange;
+  if (Polygon.ThinTop < Polygon.ThinBottom) then
+    FThinLineCount := Polygon.ThinLine;
 end;
 
 procedure TVPR3PolygonList.Grow(PointCount, ContourCount: Integer);
@@ -520,6 +553,234 @@ begin
   Inc(FRangeCount, Count);
   CalcRanges(@FPoints[Polygon.FirstPoint], @FRanges[Polygon.FirstRange], Polygon.PointCount - 1,
     Polygon.Bounds, Polygon.Top);
+end;
+
+// Error = limit for the rounding errors, see ThinRows
+procedure TVPR3PolygonList.AddThinLine(var Polygon: TVPR3Polygon; const Edges: array of Integer; ColumnCount: Integer;
+  Error: Single);
+var
+  Line: ^TVPR3ThinLine;
+  Edge: ^TVPR3ThinEdge;
+  P, P0, P1: PFloatPoint;
+  i, j: Integer;
+  DX, DY, K, X0, Y0, Slope, AbsK, Flat, ErrorK, FlatHeight: Single;
+  SteepMask: Cardinal;
+begin
+  if (FThinLineCount >= Length(FThinLines)) then
+    SetLength(FThinLines, Max(16, FThinLineCount * 2));
+  Polygon.ThinLine := FThinLineCount;
+  Line := @FThinLines[FThinLineCount];
+  Inc(FThinLineCount);
+
+  Edge := @Line.EdgeL;
+  for j := 0 to 1 do
+  begin
+    P := @FPoints[Polygon.FirstPoint + Edges[j]];
+    P0 := P;
+    P1 := P + 1;
+    if (P1.Y < P0.Y) then
+    begin
+      P0 := P1;
+      P1 := P;
+    end;
+    // The same rounding as in AddEdges, so one operation at a time
+    X0 := P0.X - Polygon.Left;
+    Y0 := P0.Y - Polygon.Top;
+    DX := P1.X - Polygon.Left;
+    DX := DX - X0;
+    DY := P1.Y - Polygon.Top;
+    DY := DY - Y0;
+    K := DX / DY;
+    DX := Abs(DX);
+    Slope := DY / Max(DX, 1E-5);
+
+    AbsK := 0;
+    Flat := 0;
+    ErrorK := 0;
+    FlatHeight := 0;
+    SteepMask := $FFFFFFFF;
+    if (DX > DY) then
+    begin
+      AbsK := Abs(K);
+      Flat := 0.5;
+      ErrorK := Slope * 1.05;
+      FlatHeight := AbsK * 0.5;
+      SteepMask := 0;
+    end;
+    for i := 0 to 3 do
+    begin
+      Edge.Y0[i] := Y0;
+      Edge.K[i] := K;
+      Edge.X0[i] := X0;
+      Edge.AbsK[i] := AbsK;
+      Edge.Flat[i] := Flat;
+      Edge.ErrorK[i] := ErrorK;
+      Edge.FlatHeight[i] := FlatHeight;
+      Edge.SteepMask[i] := SteepMask;
+      Edge.HalfSlope[i] := Slope * 0.5;
+    end;
+    Inc(Edge);
+  end;
+  for i := 0 to 3 do
+    Line.Error[i] := Error;
+  Line.Columns := ColumnCount * 16;
+end;
+
+// If only the two highest edges go through some rows, and they are close together, RenderThin can
+// do these rows. Typical for lines, also with round ends.
+procedure TVPR3PolygonList.FindThinRows(var Polygon: TVPR3Polygon; const ClipRect: TFloatRect);
+const
+  MaxSize = 8192;                       // Larger edges are not exact enough
+  Tolerance = 1 / 1024;
+  Margin = 1 / 64;                      // Distance to the ends of the edges
+var
+  P: PFloatPoint;
+  i, j, Count, First, Last, ColumnCount: Integer;
+  Edges: array[0..1] of Integer;
+  X, K: array[0..1] of Double;
+  H, Height0, Height1, Top, Bottom, DX, DY, Limit, Width0, Width1, Y: Double;
+
+  // The edge has to stay on one side of Limit, leave out the other rows
+  function CutRows(Edge: Integer; Right: Boolean): Boolean;
+  var
+    D0, D1: Double;
+  begin
+    Result := False;
+    D0 := X[Edge] - Limit;
+    D1 := D0 + (Last - First) * K[Edge];
+    if (Right) then
+    begin
+      D0 := -D0;
+      D1 := -D1;
+    end;
+    if (D0 < 0) and (D1 < 0) then
+      Exit;
+    if (D0 < 0) or (D1 < 0) then
+    begin
+      Y := First + (Limit - X[Edge]) / K[Edge];
+      if (D0 < 0) then
+      begin
+        i := RoundUp(Y) - First;
+        Inc(First, i);
+        X[0] := X[0] + i * K[0];
+        X[1] := X[1] + i * K[1];
+      end else
+        Last := RoundDown(Y);
+    end;
+    Result := (Last - First >= ThinMinRows - 1);
+  end;
+
+begin
+  if (not Assigned(ThinRows)) then
+    Exit;
+  Count := Polygon.PointCount - 1;
+  if (Polygon.Width > MaxSize) then
+    Exit;
+
+  // The two highest edges
+  P := @FPoints[Polygon.FirstPoint];
+  Height0 := 0;
+  Height1 := 0;
+  Edges[0] := 0;
+  Edges[1] := 0;
+  for i := 0 to Count - 1 do
+  begin
+    H := Abs(P[i + 1].Y - P[i].Y);
+    if (H > Height0) then
+    begin
+      Edges[1] := Edges[0];
+      Height1 := Height0;
+      Edges[0] := i;
+      Height0 := H;
+    end else
+    if (H > Height1) then
+    begin
+      Edges[1] := i;
+      Height1 := H;
+    end;
+  end;
+  if (Height1 < ThinMinRows) or (Height0 > MaxSize) then
+    Exit;
+
+  // The rows both of them go through
+  Top := ClipRect.Top;
+  Bottom := ClipRect.Bottom;
+  for j := 0 to 1 do
+  begin
+    i := Edges[j];
+    if (P[i].Y < P[i + 1].Y) then
+    begin
+      if (P[i].Y > Top) then
+        Top := P[i].Y;
+      if (P[i + 1].Y < Bottom) then
+        Bottom := P[i + 1].Y;
+    end else
+    begin
+      if (P[i + 1].Y > Top) then
+        Top := P[i + 1].Y;
+      if (P[i].Y < Bottom) then
+        Bottom := P[i].Y;
+    end;
+  end;
+  if (Bottom - Top < ThinMinRows) then
+    Exit;
+
+  First := RoundUp(Top + Margin);
+  Last := RoundDown(Bottom - Margin);   // Not included
+  for j := 0 to 1 do
+  begin
+    i := Edges[j];
+    DX := P[i + 1].X - P[i].X;
+    DY := P[i + 1].Y - P[i].Y;
+    // AddEdges would cut edges that are partly outside
+    if (Abs(DX) > ThinMaxSlope * Abs(DY)) or (not IsInside(P + i, Polygon.Bounds)) or
+      (not IsInside(P + i + 1, Polygon.Bounds)) then
+      Exit;
+    K[j] := DX / DY;
+    X[j] := P[i].X + (First - P[i].Y) * K[j];
+  end;
+  if (X[0] + (Last - First) * 0.5 * K[0] > X[1] + (Last - First) * 0.5 * K[1]) then
+  begin
+    H := X[0];
+    X[0] := X[1];
+    X[1] := H;
+    H := K[0];
+    K[0] := K[1];
+    K[1] := H;
+    i := Edges[0];
+    Edges[0] := Edges[1];
+    Edges[1] := i;
+  end;
+  Width0 := X[1] - X[0];
+  Width1 := Width0 + (Last - First) * (K[1] - K[0]);
+  // Edges that cross each other, or too far apart
+  if (Width0 < -Tolerance) or (Width1 < -Tolerance) or (Width0 > ThinMaxWidth) or (Width1 > ThinMaxWidth) then
+    Exit;
+
+  // Other edges in these rows
+  for i := 0 to Count - 1 do
+    if ((P[i].Y < Bottom) or (P[i + 1].Y < Bottom)) and ((P[i].Y > Top) or (P[i + 1].Y > Top)) and
+      (i <> Edges[0]) and (i <> Edges[1]) then
+      Exit;
+
+  // The same number of pixels in all rows, always enough. A multiple of four.
+  H := Abs(K[0]);
+  if (Abs(K[1]) > H) then
+    H := Abs(K[1]);
+  ColumnCount := (RoundDown(Max(Width0, Width1) + H) + 2 + 3) and (not 3);
+
+  // Only the rows that are completely inside, including the empty pixels after the right edge
+  Limit := ClipRect.Left;
+  if (not CutRows(0, False)) then
+    Exit;
+  Limit := ClipRect.Right - ColumnCount;
+  if (not CutRows(0, True)) then
+    Exit;
+
+  Polygon.ThinTop := First;
+  Polygon.ThinBottom := Last;
+  // Each pixel is the sum of some values up to the size in the inner parentheses
+  AddThinLine(Polygon, Edges, ColumnCount, (16 + 3 * (Max(Width0, Width1) + H + 2)) / (1 shl 24));
 end;
 
 function TVPR3PolygonList.Add(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect;
@@ -638,6 +899,14 @@ begin
   Polygon.Width := RoundUp(MaxX) - Polygon.Left;
   Polygon.Height := RoundUp(MaxY) - Polygon.Top;
 
+  Polygon.ThinTop := 0;
+  Polygon.ThinBottom := 0;
+  Polygon.ThinScale := 0;
+  // Most polygons are too low
+  if (Polygon.Height >= ThinMinRows) and (Polygon.Height >= Polygon.PointCount) and (Polygon.ContourCount = 1) and
+    (Polygon.PointCount <= MaxThinPoints + 1) then
+    FindThinRows(Polygon, ClipRect);
+
   Polygon.FirstRange := -1;
   // Low contours, e.g. text, are skipped as a whole
   if (MaxHeight > VPR3BandHeight) and (Polygon.PointCount > 2 * RangeSize) then
@@ -669,8 +938,9 @@ var
 begin
   inherited Create;
 
-  FBufferMemory := AllocMem(SizeOf(TVPR3Buffer) + BufferPadding);
+  FBufferMemory := AllocMem(SizeOf(TVPR3Buffer) + SizeOf(TVPR3Thin) + BufferPadding);
   FBuffer := AlignBuffer(FBufferMemory);
+  FThin := AlignBuffer(PByte(FBuffer) + SizeOf(TVPR3Buffer));
   for i := 0 to 3 do
   begin
     FBuffer.One[i] := 1;
@@ -687,6 +957,11 @@ begin
     FBuffer.UnusedSlots[i] := (MaxPieces + 20) * 4;
     FBuffer.AbsMask[i] := $7FFFFFFF;
     FBuffer.MiddleMask[i] := $FFFFFFFF;
+
+    FThin.One[i] := 1;
+    FThin.Half[i] := 0.5;
+    FThin.Four[i] := 4;
+    FThin.AbsMask[i] := $7FFFFFFF;
   end;
 end;
 
@@ -968,6 +1243,66 @@ begin
   end;
 end;
 
+procedure SetThinScale(var Polygon: TVPR3Polygon; Scale: Single);
+begin
+  Polygon.ThinScale := Scale;
+end;
+
+function HasThinRows(const Polygon: TVPR3Polygon; const RenderSpans: TVPR3SpansProc): Boolean;
+begin
+  Result := (Polygon.ThinScale > 0) and (Polygon.ThinTop < Polygon.ThinBottom) and (Assigned(RenderSpans));
+end;
+
+// Only a few rows are uncertain, these are done by RenderPart
+procedure TVPR3Rasterizer.RenderThin(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
+  const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
+var
+  Thin: PVPR3Thin;
+  Span: PVPR3Span;
+  Values: PSingle;
+  i, Count, Columns, MaxCount: Integer;
+begin
+  Thin := FThin;
+  Move(List.FThinLines[Polygon.ThinLine], Thin.Line, SizeOf(Thin.Line));
+  Columns := Thin.Line.Columns div 16;
+  Thin.Stride := Columns * SizeOf(Single);
+  for i := 0 to 3 do
+  begin
+    Thin.Rows[i] := FirstY - Polygon.Top + i;
+    Thin.Scale[i] := Polygon.ThinScale;
+  end;
+  MaxCount := Min(MaxThinRows, (MaxValues div Columns) and (not 3));
+
+  while (FirstY <= LastY) do
+  begin
+    Reserve(Polygon.Width, 1);
+    Count := Min(LastY - FirstY + 1, MaxCount);
+    Thin.Count := Count;
+    Thin.Index := 0;
+    ThinRows(Thin, PSingle(FRow));
+
+    Span := FSpans;
+    Values := PSingle(FRow);
+    for i := 0 to Count - 1 do
+    begin
+      Span.X := Polygon.Left + Thin.Start[i];
+      Span.Y := FirstY + i;
+      Span.Count := Columns;
+      Span.Values := Values;
+      if (Thin.Uncertain[i] = 0) then
+        Inc(Span);
+      Inc(Values, Columns);
+    end;
+    if (Span <> FSpans) then
+      RenderSpans(Data, FSpans, (PByte(Span) - PByte(FSpans)) div SizeOf(TVPR3Span), FRow, Count * Columns);
+
+    for i := 0 to Count - 1 do
+      if (Thin.Uncertain[i] <> 0) then
+        RenderPart(List, Polygon, FirstY + i, FirstY + i, RenderSpan, Data, RenderSpans);
+    Inc(FirstY, Count);
+  end;
+end;
+
 procedure TVPR3Rasterizer.RenderBand(const Polygon: TVPR3Polygon; RowCount: Integer;
   const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
 var
@@ -1091,12 +1426,35 @@ end;
 
 //------------------------------------------------------------------------------
 
-procedure TVPR3Rasterizer.RenderRows(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
+procedure TVPR3Rasterizer.RenderPart(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
   const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
 var
   RowCount, First, Last: Integer;
-  Completed: Boolean;
   Band: TVPR3Polygon;
+begin
+  RowCount := LastY - FirstY + 1;
+  if (Polygon.PointCount <= MaxNarrowPoints) and (Polygon.Width >= MinNarrowWidth) then
+  begin
+    GetBandBlocks(List, Polygon, FirstY, LastY + 1, First, Last);
+    Band := Polygon;
+    Inc(Band.Left, First * BlockSize);
+    Band.Width := Min(Polygon.Width, (Last + 1) * BlockSize) - First * BlockSize;
+    SetupBand(Polygon, FirstY - Polygon.Top, RowCount, First, Band.Width);
+    AddContours(List, Polygon, FirstY - Polygon.Top, LastY + 1 - Polygon.Top);
+    RenderBand(Band, RowCount, RenderSpan, Data, RenderSpans);
+  end else
+  begin
+    SetupBand(Polygon, FirstY - Polygon.Top, RowCount, 0, Polygon.Width);
+    AddContours(List, Polygon, FirstY - Polygon.Top, LastY + 1 - Polygon.Top);
+    RenderBand(Polygon, RowCount, RenderSpan, Data, RenderSpans);
+  end;
+end;
+
+procedure TVPR3Rasterizer.RenderRows(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
+  const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
+var
+  Last: Integer;
+  Completed: Boolean;
 begin
   // Called from RenderSpan? The buffers are in use
   if (FActive) then
@@ -1106,28 +1464,23 @@ begin
     FirstY := Polygon.Top;
   if (LastY >= Polygon.Top + Polygon.Height) then
     LastY := Polygon.Top + Polygon.Height - 1;
-  RowCount := LastY - FirstY + 1;
-  if (RowCount <= 0) then
+  if (FirstY > LastY) then
     Exit;
 
   Completed := False;
   FActive := True;
   try
-    if (Polygon.PointCount <= MaxNarrowPoints) and (Polygon.Width >= MinNarrowWidth) then
+    // Up to three parts if there are thin rows
+    if (HasThinRows(Polygon, RenderSpans)) and (FirstY < Polygon.ThinBottom) and (LastY >= Polygon.ThinTop) then
     begin
-      GetBandBlocks(List, Polygon, FirstY, LastY + 1, First, Last);
-      Band := Polygon;
-      Inc(Band.Left, First * BlockSize);
-      Band.Width := Min(Polygon.Width, (Last + 1) * BlockSize) - First * BlockSize;
-      SetupBand(Polygon, FirstY - Polygon.Top, RowCount, First, Band.Width);
-      AddContours(List, Polygon, FirstY - Polygon.Top, LastY + 1 - Polygon.Top);
-      RenderBand(Band, RowCount, RenderSpan, Data, RenderSpans);
-    end else
-    begin
-      SetupBand(Polygon, FirstY - Polygon.Top, RowCount, 0, Polygon.Width);
-      AddContours(List, Polygon, FirstY - Polygon.Top, LastY + 1 - Polygon.Top);
-      RenderBand(Polygon, RowCount, RenderSpan, Data, RenderSpans);
+      if (FirstY < Polygon.ThinTop) then
+        RenderPart(List, Polygon, FirstY, Polygon.ThinTop - 1, RenderSpan, Data, RenderSpans);
+      Last := Min(LastY, Polygon.ThinBottom - 1);
+      RenderThin(List, Polygon, Max(FirstY, Polygon.ThinTop), Last, RenderSpan, Data, RenderSpans);
+      FirstY := Last + 1;
     end;
+    if (FirstY <= LastY) then
+      RenderPart(List, Polygon, FirstY, LastY, RenderSpan, Data, RenderSpans);
 
     Completed := True;
   finally
@@ -1142,14 +1495,24 @@ end;
 procedure TVPR3Rasterizer.RenderPolygon(List: TVPR3PolygonList; const Polygon: TVPR3Polygon;
   const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
 var
-  Y, Bottom: Integer;
+  Y, Last, Bottom: Integer;
 begin
   Y := Polygon.Top;
   Bottom := Polygon.Top + Polygon.Height;
   while (Y < Bottom) do
   begin
-    RenderRows(List, Polygon, Y, Y + VPR3BandHeight - 1, RenderSpan, Data, RenderSpans);
-    Inc(Y, VPR3BandHeight);
+    Last := Y + VPR3BandHeight - 1;
+    if (HasThinRows(Polygon, RenderSpans)) then
+    begin
+      // All thin rows at once
+      if (Y < Polygon.ThinTop) then
+        Last := Min(Last, Polygon.ThinTop - 1)
+      else
+      if (Y < Polygon.ThinBottom) then
+        Last := Polygon.ThinBottom - 1;
+    end;
+    RenderRows(List, Polygon, Y, Last, RenderSpan, Data, RenderSpans);
+    Y := Last + 1;
   end;
 end;
 
@@ -1186,6 +1549,7 @@ begin
   Registry.RegisterBinding(@@FindRuns, 'FindRuns');
   Registry.RegisterBinding(@@SolidWinding, 'SolidWinding');
   Registry.RegisterBinding(@@CopyNeeded, 'CopyNeeded');
+  Registry.RegisterBinding(@@ThinRows, 'ThinRows');
 
   Registry[@@CopyContour].Add(  @CopyContour_Pas,       [isPascal]).Name := 'CopyContour_Pas';
   Registry[@@AddEdges].Add(     @AddEdges_Pas,          [isPascal]).Name := 'AddEdges_Pas';
@@ -1203,6 +1567,9 @@ begin
   Registry[@@FindRuns].Add(     @FindRuns_SSE2,         [isSSE2]).Name := 'FindRuns_SSE2';
   Registry[@@SolidWinding].Add( @SolidWinding_SSE2,     [isSSE2]).Name := 'SolidWinding_SSE2';
   Registry[@@CopyNeeded].Add(   @CopyNeeded_SSE2,       [isSSE2]).Name := 'CopyNeeded_SSE2';
+{$ifndef VPR3_OMIT_THIN_LINES}
+  Registry[@@ThinRows].Add(     @ThinRows_SSE2,         [isSSE2]).Name := 'ThinRows_SSE2';
+{$endif}
 {$ifend}
 
   Registry.RebindAll;

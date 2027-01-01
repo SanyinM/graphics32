@@ -389,6 +389,13 @@ end;
 //      TPolygonRenderer32VPR3
 //
 //------------------------------------------------------------------------------
+// Only for solid colors with MakeAlphaNonZeroUP, it rounds alpha * coverage
+procedure CheckThinRows(var Polygon: TVPR3Polygon; const FillProc: TFillProc; Color: TColor32);
+begin
+  if (@FillProc = @MakeAlphaNonZeroUP) then
+    SetThinScale(Polygon, Color shr 24);
+end;
+
 constructor TPolygonRenderer32VPR3.Create;
 begin
   inherited Create;
@@ -474,6 +481,7 @@ begin
   if (not Bitmap.MeasuringMode) then
   begin
     UpdateFillProc;
+    CheckThinRows(Polygon, FillProc, Color);
     RenderSpanEvent := GetRenderSpan();
     if (CanRenderSpans) then
       RenderSpansProc := @TPolygonRenderer32VPR3.RenderSpans
@@ -841,6 +849,7 @@ begin
   Command.FillMode := FillMode;
   if (not AddPolygon(Command^, Points, ClipRect)) then
     Exit;
+  CheckThinRows(Command.Polygon, Command.FillProc, Color);
 
 {$IFDEF CHANGENOTIFICATIONS}
   // Check the update state now, but notify only once, after the batch

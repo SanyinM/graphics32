@@ -5,6 +5,8 @@ VPR3 is an anti-aliased polygon rasterizer. It calculates the exact coverage of 
 | Unit | Contents |
 |---|---|
 | `GR32_VPR3` | The rasterizer: `TVPR3PolygonList`, `TVPR3Rasterizer` |
+| `GR32.VPR3.Pascal`, `GR32.VPR3.SSE2` | The functions with a Pascal and an SSE2 version |
+| `GR32.VPR3.Types` | Types and constants shared by these units |
 | `GR32_Polygons.VPR3` | The renderers |
 | `GR32_Polygons.Threading` | The thread pool, and the base class of the multi-threaded renderers |
 
@@ -92,6 +94,27 @@ A long diagonal line is as wide as its bounding box, but inside a band it only t
 
 Other polygons use the whole width. With more points, e.g. rings, it takes longer to find the columns than it saves.
 
+### Thin lines
+
+In most rows of a line there are only two edges, the left and the right side. Then the coverage can be calculated directly, without the buffer and the map. For each pixel `ThinRows` calculates the area between the two edges, up to the right side of the pixel. The difference to the previous pixel is the coverage. It does four rows at once, one column of pixels after the other.
+
+`FindThinRows` looks for these rows when the polygon is added:
+
+* One contour with up to 40 points, so lines with round ends are included.
+* At least 24 rows with only two edges, which are at most 48 pixels apart.
+* The edges go at most 16 pixels to the side per row, so nearly horizontal lines are not included.
+* The rows are completely inside the clip rect, and the polygon is at most 8192 pixels wide.
+
+The other rows, e.g. the ends of the line, are rendered as usual.
+
+The coverage has other rounding errors than the sum of the buffer, but there is a limit for the difference. If alpha * coverage is so close to the middle between two integers that it could be rounded to the other side, the row is rendered as usual too. This is rare, and it means that the alpha values are always the same as without `ThinRows`. That's why it has to know the alpha of the color, see `SetThinScale`.
+
+Only the coverage is calculated differently. It's converted to alpha and blended by the same functions as all other spans.
+
+It's only used for a solid color with the winding fill mode and `cmBlend`. Fillers, the LCD renderers and everything else work as usual. There is only an SSE2 version. Define `VPR3_OMIT_THIN_LINES` to disable it.
+
+> **Note:** The spans of these rows start and end at other pixels than usual. If `BlendLine` doesn't round the last pixels of a span like the others, a few pixels can differ by one level.
+
 ## 4. Clipping
 
 The polygon isn't clipped. Edges outside the clip rect are moved to the border instead, since only their height matters for the pixels to the right of them.
@@ -132,26 +155,32 @@ TPolygonRenderer32VPR3.PolyPolygonFS
 ├─ TVPR3PolygonList.Add
 │  ├─ CopyContour               copy the points, get the bounds of the contour
 │  ├─ CopyNeeded                if the contour is partly outside the clip rect
+│  ├─ FindThinRows              rows of a line with only two edges
 │  └─ AddRanges                 if a contour is higher than 32 rows
 │     └─ CalcRanges             top and bottom of every 16 edges
 └─ TVPR3Rasterizer.RenderPolygon
    └─ RenderRows                for each band
-      ├─ GetBandBlocks          only for wide polygons with a few points
-      ├─ SetupBand
-      ├─ AddContours            skips contours and ranges in other bands
-      │  ├─ AddEdges            four edges at once with SSE2
-      │  └─ AddClippedEdges     if partly outside the clip rect
-      │     ├─ AddEdges         the edges that are inside
-      │     └─ AddOutsideEdge   moves the outer parts to the border
-      └─ RenderBand
-         ├─ FindRuns            marked blocks of a row, with the short gaps
-         ├─ SumBlocks           sum and clear
-         ├─ SolidWinding        is the coverage of the gap a whole number?
-         ├─ RenderSpans         solid colors, all spans at once
-         └─ RenderVisible       fillers and LCD, trims the ends, calls RenderSpan
+      ├─ RenderThin             thin lines with a solid color
+      │  ├─ ThinRows            coverage of four rows at once
+      │  ├─ RenderSpans         all rows at once
+      │  └─ RenderPart          the few rows that are not certain
+      └─ RenderPart             everything else
+         ├─ GetBandBlocks       only for wide polygons with a few points
+         ├─ SetupBand
+         ├─ AddContours         skips contours and ranges in other bands
+         │  ├─ AddEdges         four edges at once with SSE2
+         │  └─ AddClippedEdges  if partly outside the clip rect
+         │     ├─ AddEdges      the edges that are inside
+         │     └─ AddOutsideEdge moves the outer parts to the border
+         └─ RenderBand
+            ├─ FindRuns         marked blocks of a row, with the short gaps
+            ├─ SumBlocks        sum and clear
+            ├─ SolidWinding     is the coverage of the gap a whole number?
+            ├─ RenderSpans      solid colors, all spans at once
+            └─ RenderVisible    fillers and LCD, trims the ends, calls RenderSpan
 ```
 
-`CopyContour`, `CopyNeeded`, `CalcRanges`, `AddEdges`, `SumBlocks`, `FindRuns` and `SolidWinding` have a Pascal and an SSE2 version, see [CPU Feature Detection](docs/guide/cpu-feature-detection.md). Only the Pascal versions are used with FPC.
+`CopyContour`, `CopyNeeded`, `CalcRanges`, `AddEdges`, `SumBlocks`, `FindRuns` and `SolidWinding` have a Pascal and an SSE2 version, see [CPU Feature Detection](docs/guide/cpu-feature-detection.md). Only the Pascal versions are used with FPC. `ThinRows` only has an SSE2 version, without it all rows are rendered as usual.
 
 ## Usage
 
@@ -274,6 +303,14 @@ Narrow bands were added later. The gain for VPR3MT, with prepared polygons (100 
 | Thick lines | 5 % | 7 % | 13-15 % | 11 % |
 
 With 1920 x 1080 pixels and Win32 it's about 2 %. There is no clear difference in the other tests.
+
+`ThinRows` was added later. The gain with prepared polygons (1000 per batch, 734 x 353 pixels, Win32 and Win64):
+
+| Test | VPR3 | VPR3MT, 6 threads |
+|---|---:|---:|
+| Thin lines, 1 pixel | 75-80 % | 73-78 % |
+| Thick lines, 10 pixels | 14-16 % | 16-17 % |
+| Text | 0-1 % | 0 % |
 
 **Memory**, peak in KB, 1920 x 1080 pixels, Win64:
 

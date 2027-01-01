@@ -46,6 +46,8 @@ uses
 const
   MaxPieces = 64;                       // List of AddEdges_SSE2
   DirectEdges = 4;                      // No list up to this number of edges
+  MaxThinColumns = 72;                  // See FindThinRows, a multiple of four
+  MaxThinRows = 128;                    // Per call of ThinRows, a multiple of four
 
   // Pixels per block in the map
   BlockShift = 3;
@@ -71,6 +73,41 @@ type
     Top, Bottom: Integer;
     Clipped: Integer;                   // <> 0: Partly outside the bounds
     Padding: Integer;
+  end;
+
+  // For ThinRows, the same value in all four rows
+  TVPR3ThinEdge = record
+    Y0, K, X0: array[0..3] of Single;   // X = (Row - Y0) * K + X0
+    AbsK, Flat, ErrorK, FlatHeight: array[0..3] of Single; // 0 for steep edges, Flat = 0.5
+    SteepMask: array[0..3] of Cardinal;
+    HalfSlope: array[0..3] of Single;
+    // Of the present rows: Right end, width, area to the left of the right end, and half of the
+    // difference between the width and K
+    Right, Width, Height, Shift: array[0..3] of Single;
+  end;
+
+  TVPR3ThinLine = record
+    EdgeL, EdgeR: TVPR3ThinEdge;
+    Error: array[0..3] of Single;       // Limit for the rounding errors, without the ones of X
+    Columns: Integer;                   // Pixels per row * 16
+    Padding: array[0..2] of Integer;
+  end;
+
+  // Rows with two edges that go through the whole row. Aligned to 16 bytes.
+  PVPR3Thin = ^TVPR3Thin;
+  TVPR3Thin = record
+    Line: TVPR3ThinLine;
+    Rows, Limit: array[0..3] of Single; // The present four rows
+    Scale: array[0..3] of Single;
+    Columns: array[0..MaxThinColumns - 1, 0..3] of Single;
+    // Results: First pixel, and <> 0 if the values of the row are not certain
+    Start, Uncertain: array[0..MaxThinRows - 1] of Integer;
+    // Constants
+    One, Half, Four: array[0..3] of Single;
+    AbsMask: array[0..3] of Cardinal;
+    Stride: NativeInt;                  // Bytes per row
+    Index: NativeInt;
+    Count: Integer;
   end;
 
   PVPR3Buffer = ^TVPR3Buffer;

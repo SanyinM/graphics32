@@ -30,6 +30,7 @@ type
     procedure Rectangles;
     procedure SmallShapes;
     procedure ThinLines;
+    procedure ThinRows;
     procedure ManyEdges;
     procedure Clipped;
     procedure ClippedShortEdges;
@@ -366,6 +367,86 @@ begin
     end;
     CheckCoverage(Format('Line %d', [i]), PolyPolygon(BuildPolyline(P, 0.1 + Random * 2)), BitmapRect, Odd(i));
   end;
+end;
+
+procedure TTestVPR3Rasterizer.ThinRows;
+var
+  List: TVPR3PolygonList;
+  Polygon: TVPR3Polygon;
+  Points: TArrayOfFloatPoint;
+  Infos: array[0..1] of PCoverageInfo;
+  ClipRect: TFloatRect;
+  i, j, X, Y, Alpha, Count: Integer;
+  Values: array[0..1] of Integer;
+  Msg: string;
+begin
+  // SetThinScale allows another way to calculate the coverage. Alpha * coverage must be
+  // rounded to the same value.
+  RandSeed := 16;
+  Count := 0;
+  List := TVPR3PolygonList.Create;
+  New(Infos[0]);
+  New(Infos[1]);
+  try
+    for i := 0 to 599 do
+    begin
+      Msg := Format('Line %d', [i]);
+      Points := RandomPoints(2);
+      // Most of them high enough, and some vertical ones
+      if (i mod 4 <> 0) then
+      begin
+        Points[0].Y := Random * 40;
+        Points[1].Y := BitmapHeight - Random * 40;
+      end;
+      if (i mod 5 = 0) then
+        Points[1].X := Points[0].X + (Random(3) - 1) * 0.01;
+      if (Odd(i)) then
+        Points := BuildPolyline(Points, 0.1 + Sqr(Random) * 45)
+      else
+        Points := BuildPolyline(Points, 0.1 + Random * 4, jsMiter, esRound);
+      if (i mod 7 = 0) then
+        for j := 0 to High(Points) do
+          Points[j] := FloatPoint(Round(Points[j].X), Round(Points[j].Y));
+      ClipRect := BitmapRect;
+      if (i mod 3 = 0) then
+        ClipRect := FloatRect(41, 33, 250, 201);
+      Alpha := 1 + Random(255);
+
+      List.Clear;
+      if (not List.Add(PolyPolygon(Points), ClipRect, Polygon)) then
+        continue;
+      if (Polygon.ThinTop < Polygon.ThinBottom) then
+        Inc(Count);
+      for j := 0 to 1 do
+      begin
+        FillChar(Infos[j].Coverage, SizeOf(Infos[j].Coverage), 0);
+        FillChar(Infos[j].Rendered, SizeOf(Infos[j].Rendered), 0);
+        Infos[j].ClipRect := MakeRect(ClipRect, rrOutside);
+        SetThinScale(Polygon, j * Alpha);
+        FRasterizer.RenderPolygon(List, Polygon, StoreSpan, Infos[j], StoreSpans);
+        CheckEquals('', Infos[j].Error, Msg);
+      end;
+
+      for Y := 0 to BitmapHeight-1 do
+        for X := 0 to BitmapWidth-1 do
+        begin
+          for j := 0 to 1 do
+            Values[j] := Round(Alpha * Min(Abs(Infos[j].Coverage[Y, X]), 1));
+          if (Values[0] <> Values[1]) then
+            CheckEquals(Values[0], Values[1], Format('%s, pixel (%d, %d)', [Msg, X, Y]));
+        end;
+    end;
+  finally
+    Dispose(Infos[1]);
+    Dispose(Infos[0]);
+    List.Free;
+  end;
+
+{$if defined(PUREPASCAL) or defined(OMIT_SSE2) or defined(VPR3_OMIT_THIN_LINES)}
+  CheckEquals(0, Count, 'Lines with thin rows');
+{$else}
+  Check(Count > 200, Format('Only %d lines with thin rows', [Count]));
+{$ifend}
 end;
 
 procedure TTestVPR3Rasterizer.ManyEdges;
