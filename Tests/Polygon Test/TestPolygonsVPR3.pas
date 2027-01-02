@@ -442,7 +442,7 @@ begin
     List.Free;
   end;
 
-{$if defined(PUREPASCAL) or defined(OMIT_SSE2) or defined(VPR3_OMIT_THIN_LINES)}
+{$if defined(PUREPASCAL) or defined(OMIT_SSE2) or defined(VPR3_OMIT_FAST_THIN_LINES)}
   CheckEquals(0, Count, 'Lines with thin rows');
 {$else}
   Check(Count > 200, Format('Only %d lines with thin rows', [Count]));

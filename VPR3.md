@@ -98,9 +98,9 @@ Other polygons use the whole width. With more points, e.g. rings, it takes longe
 
 An upright rectangle doesn't need the edges, the buffer or the map. Each row is a pixel with the left edge, a solid span, and a pixel with the right edge. Only the first and the last row can have other values than the rest. `RenderRect` makes these spans directly from the coordinates, for a polygon that is a single rectangle with a solid color. This includes horizontal and vertical lines.
 
-Fillers, `cmMerge`, the LCD renderers, rotated rectangles and polygons with more than one contour, e.g. frames, are rendered as usual.
+Fillers, `cmMerge`, the LCD renderers, rotated rectangles and polygons with more than one contour, e.g. frames, are rendered as usual. Define `VPR3_OMIT_FAST_RECTS` to disable it.
 
-> **Note:** Alpha is the same as usual, except for very rare differences of one level. But the spans start and end at other pixels. If `BlendLine` doesn't round all pixels of a span like `BlendMems`, the pixels next to the left and right edge can differ by one level.
+> **Note:** The values are added in the same order as in `AddEdges` and `SumBlocks`, so alpha is the same as usual. But the spans start and end at other pixels. If `BlendLine` doesn't round all pixels of a span like `BlendMems`, the pixels next to the left and right edge can differ by one level.
 
 ### Thin lines
 
@@ -119,7 +119,7 @@ The coverage has other rounding errors than the sum of the buffer, but there is 
 
 Only the coverage is calculated differently. It's converted to alpha and blended by the same functions as all other spans.
 
-It's only used for a solid color with the winding fill mode and `cmBlend`. Fillers, the LCD renderers and everything else work as usual. There is only an SSE2 version. Define `VPR3_OMIT_THIN_LINES` to disable it.
+It's only used for a solid color with the winding fill mode and `cmBlend`. Fillers, the LCD renderers and everything else work as usual. There is only an SSE2 version. Define `VPR3_OMIT_FAST_THIN_LINES` to disable it.
 
 > **Note:** The spans of these rows start and end at other pixels than usual. If `BlendLine` doesn't round the last pixels of a span like the others, a few pixels can differ by one level.
 

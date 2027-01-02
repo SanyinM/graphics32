@@ -219,8 +219,10 @@ type
     procedure ClearBuffers;
     procedure SetupBand(const Polygon: TVPR3Polygon; Row, RowCount, Block, Width: Integer);
     procedure AddContours(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; Top, Bottom: Single);
+{$ifndef VPR3_OMIT_FAST_RECTS}
     procedure RenderRect(const Polygon: TVPR3Polygon; FirstRow, LastRow: Integer; Data: Pointer;
       const RenderSpans: TVPR3SpansProc);
+{$endif}
     procedure RenderPart(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
       const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
     procedure RenderThin(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
@@ -280,6 +282,12 @@ uses
   {$define VPR3_SSE2}
 {$ifend}
 
+// Some shapes have a faster way to calculate the coverage. All of them are enabled by default.
+// These defines only disable the faster way, the shapes are then rendered like all others:
+//
+//   VPR3_OMIT_FAST_RECTS               Upright rectangles, see RenderRect
+//   VPR3_OMIT_FAST_THIN_LINES          Thin lines, see RenderThin
+
 const
   // Render the spans if there are more than this. The values should fit in the L1 cache.
   MaxValues = 4096;
@@ -335,7 +343,7 @@ var
 
   // Coverage of rows with two edges. nil if there is no fast version: Then these rows are not
   // treated differently.
-  // Define VPR3_OMIT_THIN_LINES to disable it.
+  // Define VPR3_OMIT_FAST_THIN_LINES to disable it.
   ThinRows: procedure(Thin: PVPR3Thin; Dst: PSingle);
 
 
@@ -789,6 +797,7 @@ begin
   AddThinLine(Polygon, Edges, ColumnCount, (16 + 3 * (Max(Width0, Width1) + H + 2)) / (1 shl 24));
 end;
 
+{$ifndef VPR3_OMIT_FAST_RECTS}
 // 0 = not an upright rectangle, otherwise the sign of the coverage
 function GetRectDirection(const P: TArrayOfFloatPoint): Integer;
 begin
@@ -804,6 +813,7 @@ begin
   if ((P[2].X > P[0].X) <> (P[2].Y > P[0].Y)) then
     Result := -Result;
 end;
+{$endif}
 
 function TVPR3PolygonList.Add(const Points: TArrayOfArrayOfFloatPoint; const ClipRect: TFloatRect;
   out Polygon: TVPR3Polygon; ScaleX: Single): Boolean;
@@ -922,8 +932,10 @@ begin
   Polygon.Height := RoundUp(MaxY) - Polygon.Top;
 
   Polygon.RectDirection := 0;
+{$ifndef VPR3_OMIT_FAST_RECTS}
   if (Length(Points) = 1) then
     Polygon.RectDirection := GetRectDirection(Points[0]);
+{$endif}
 
   Polygon.ThinTop := 0;
   Polygon.ThinBottom := 0;
@@ -1279,7 +1291,7 @@ begin
   Result := (Polygon.ThinScale > 0) and (Polygon.ThinTop < Polygon.ThinBottom) and (Assigned(RenderSpans));
 end;
 
-// Only a few rows are uncertain, these are done by RenderPart
+// Rows with only two edges that are close together, see FindThinRows
 procedure TVPR3Rasterizer.RenderThin(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
   const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
 var
@@ -1288,6 +1300,31 @@ var
   Values: PSingle;
   i, Count, Columns, MaxCount: Integer;
 begin
+  (*
+  ** ThinRows calculates the area between the two edges, from the left up to the right side of
+  ** each pixel. The difference to the previous pixel is the coverage. One row, the edges go
+  ** through the middle of the row at 0.6 and 2.2:
+  **
+  **            +-------+-------+-------+-------+
+  **            |     / |       |  /    |       |
+  **            |    /##|#######|#/     |       |
+  **            |   /###|#######|/      |       |
+  **            +-------+-------+-------+-------+
+  **    Area       0.4     1.4     1.6     1.6
+  **    Coverage   0.4     1.0     0.2     0         Area - previous area
+  **
+  ** So a row needs only its two edges, no buffer and no map. Four rows are done at once, all
+  ** with the same number of pixels (Columns). Each row starts at its own pixel (Start):
+  **
+  **    Row 0         . # # .
+  **    Row 1       . # # .
+  **    Row 2       . # # .
+  **    Row 3     . # # .
+  **
+  ** The rounding is not the same as with AddEdges. If that could change alpha by one, the row
+  ** is marked as uncertain and done by RenderPart. These are only a few.
+  *)
+
   Thin := FThin;
   Move(List.FThinLines[Polygon.ThinLine], Thin.Line, SizeOf(Thin.Line));
   Columns := Thin.Line.Columns div 16;
@@ -1338,16 +1375,47 @@ begin
   Inc(Span);
 end;
 
-// Each row is a pixel with the left edge, a solid span, and a pixel with the right edge.
-// Only the first and the last row can have other values than the rest.
+{$ifndef VPR3_OMIT_FAST_RECTS}
+// A single upright rectangle with a solid color, also horizontal and vertical lines. Doesn't need
+// the edges, the buffer or the map.
 procedure TVPR3Rasterizer.RenderRect(const Polygon: TVPR3Polygon; FirstRow, LastRow: Integer; Data: Pointer;
   const RenderSpans: TVPR3SpansProc);
 var
-  Row, Y, First, Last: Integer;
-  Top, Bottom, Left, Right, Y0, Y1, D, LastD, RightD: Single;
+  Row, Y, First, Last, Winding: Integer;
+  Top, Bottom, Left, Right, Y0, Y1, D, LastD, LeftD, RightD: Single;
   Values: PSingle;
   Span: PVPR3Span;
 begin
+  (*
+  ** Every row has the same three parts: A pixel with the left edge, a solid span, and a
+  ** pixel with the right edge. Only the height inside the row (D) can be different, in
+  ** the first and in the last row.
+  **
+  ** From (0.4, 0.5) to (4.3, 3):
+  **
+  **              0                                       Last
+  **            +-------+-------+-------+-------+-------+
+  **            |       |       |       |       |       |
+  **    Row 0   |   ####|#######|#######|#######|##     |   D = 0.5
+  **            +-------+-------+-------+-------+-------+
+  **    Row 1   |   ####|#######|#######|#######|##     |   D = 1
+  **            |   ####|#######|#######|#######|##     |
+  **            +-------+-------+-------+-------+-------+
+  **    Row 2   |   ####|#######|#######|#######|##     |   D = 1, same values as row 1
+  **            |   ####|#######|#######|#######|##     |
+  **            +-------+-------+-------+-------+-------+
+  **    Row 0      0.3     0.5     0.5     0.5    0.15
+  **    Row 1, 2   0.6     1.0     1.0     1.0    0.3
+  **    Spans   | Pixel | Solid                 | Pixel |
+  **
+  **    Values[0] = D * 0.6     Left pixel
+  **    Values[1] = D           Solid span, a single value for all pixels
+  **    Values[2] = D * 0.3     Right pixel
+  **
+  ** The values are only calculated again if D changes. They are not calculated as above but
+  ** in the same order as in AddEdges and SumBlocks, otherwise the rounding would change.
+  *)
+
   Reserve(Polygon.Width, 1);
   Top := Polygon.Bounds.Top - Polygon.Top;
   Bottom := Polygon.Bounds.Bottom - Polygon.Top;
@@ -1375,14 +1443,32 @@ begin
     begin
       LastD := D;
       Inc(Values, 4);
-      // Same order as AddEdges and SumBlocks, for the same rounding
-      RightD := 1 - (Right - Last);
-      RightD := D * RightD;
-      Values[0] := D * (1 - Left);
-      Values[1] := Values[0] + D * Left;
-      Values[2] := Values[1] - RightD;
-      if (Last = 0) then
-        Values[0] := Values[0] - RightD; // Both edges in the same pixel
+      // Same order as AddEdges and SumBlocks, one operation at a time, for the same rounding
+      LeftD := D * Left;
+      Values[0] := D - LeftD;
+      Values[1] := Values[0] + LeftD;
+      RightD := D * (Right - Last);
+      RightD := D - RightD;
+      if (Last = 0) then                // Both edges in the same pixel
+      begin
+        Values[0] := Values[0] - RightD;
+        Values[2] := Values[0];
+      end else
+      if (Last < 3) then                // The pixels of a block are added first
+      begin
+        LeftD := LeftD - RightD;
+        Values[2] := LeftD + Values[0];
+      end else
+      begin
+        Values[2] := Values[1];
+        if (Last >= (MinGapBlocks + 1) * BlockSize) then
+        begin
+          Winding := SolidWinding(Values[1]); // Gap, see RenderBand
+          if (Winding <> NotSolid) then
+            Values[2] := Winding;
+        end;
+        Values[2] := Values[2] - RightD;
+      end;
       Values[3] := 0;
     end;
 
@@ -1398,6 +1484,7 @@ begin
   RenderSpans(Data, FSpans, (PByte(Span) - PByte(FSpans)) div SizeOf(TVPR3Span), FRow,
     (PByte(Values) - PByte(FRow)) div SizeOf(Single) + 4);
 end;
+{$endif}
 
 //------------------------------------------------------------------------------
 
@@ -1568,11 +1655,13 @@ begin
   Completed := False;
   FActive := True;
   try
+{$ifndef VPR3_OMIT_FAST_RECTS}
     if (Polygon.RectDirection <> 0) and (Assigned(RenderSpans)) then
     begin
       RenderRect(Polygon, FirstY - Polygon.Top, LastY - Polygon.Top, Data, RenderSpans);
       FirstY := LastY + 1;
     end else
+{$endif}
     // Up to three parts if there are thin rows
     if (HasThinRows(Polygon, RenderSpans)) and (FirstY < Polygon.ThinBottom) and (LastY >= Polygon.ThinTop) then
     begin
@@ -1670,7 +1759,7 @@ begin
   Registry[@@FindRuns].Add(     @FindRuns_SSE2,         [isSSE2]).Name := 'FindRuns_SSE2';
   Registry[@@SolidWinding].Add( @SolidWinding_SSE2,     [isSSE2]).Name := 'SolidWinding_SSE2';
   Registry[@@CopyNeeded].Add(   @CopyNeeded_SSE2,       [isSSE2]).Name := 'CopyNeeded_SSE2';
-{$ifndef VPR3_OMIT_THIN_LINES}
+{$ifndef VPR3_OMIT_FAST_THIN_LINES}
   Registry[@@ThinRows].Add(     @ThinRows_SSE2,         [isSSE2]).Name := 'ThinRows_SSE2';
 {$endif}
 {$ifend}
