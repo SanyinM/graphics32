@@ -98,9 +98,21 @@ Other polygons use the whole width. With more points, e.g. rings, it takes longe
 
 An upright rectangle doesn't need the edges, the buffer or the map. Each row is a pixel with the left edge, a solid span, and a pixel with the right edge. Only the first and the last row can have other values than the rest. `RenderRect` makes these spans directly from the coordinates, for a polygon that is a single rectangle with a solid color. This includes horizontal and vertical lines.
 
-Fillers, `cmMerge`, the LCD renderers, rotated rectangles and polygons with more than one contour, e.g. frames, are rendered as usual. Define `VPR3_OMIT_FAST_RECTS` to disable it.
+Fillers, `cmMerge`, the LCD renderers, rotated rectangles and polygons with more than one contour are not rendered this way. Define `VPR3_OMIT_FAST_RECTS` to disable it.
 
 > **Note:** The values are added in the same order as in `AddEdges` and `SumBlocks`, so alpha is the same as usual. But the spans start and end at other pixels. If `BlendLine` doesn't round all pixels of a span like `BlendMems`, the pixels next to the left and right edge can differ by one level.
+
+### Rows with vertical edges only
+
+All rows of a frame, or the middle of a rounded rectangle, only have vertical edges. So these rows are all the same, up to the next start or end of an edge. `FindVerticalRows` looks for them when the polygon is added, and makes a list of the vertical edges, sorted by column:
+
+* Up to 128 points, and at least one vertical edge with 8 rows or more. Most polygons, e.g. ellipses, are skipped here.
+* At least 24 rows, and more if there are many points. Polygons that are lower than that, e.g. small text, are not checked at all.
+* If there are slanted edges, only the largest part without them.
+
+`RenderVertical` calculates one row from this list and uses the same values for all equal rows. Rows where an edge starts or ends, and less than four equal rows, are rendered as usual.
+
+The values are added in the same order as in `AddEdges` and `SumBlocks`, so the coverage is exactly the same as usual. It also works for fillers and the LCD renderers. Define `VPR3_OMIT_FAST_VERTICAL_ROWS` to disable it.
 
 ### Thin lines
 
@@ -164,6 +176,7 @@ TPolygonRenderer32VPR3.PolyPolygonFS
 │  ├─ CopyContour               copy the points, get the bounds of the contour
 │  ├─ CopyNeeded                if the contour is partly outside the clip rect
 │  ├─ GetRectDirection          is it an upright rectangle?
+│  ├─ FindVerticalRows          rows with vertical edges only
 │  ├─ FindThinRows              rows of a line with only two edges
 │  └─ AddRanges                 if a contour is higher than 32 rows
 │     └─ CalcRanges             top and bottom of every 16 edges
@@ -171,6 +184,9 @@ TPolygonRenderer32VPR3.PolyPolygonFS
    └─ RenderRows                for each band
       ├─ RenderRect             upright rectangles with a solid color
       │  └─ RenderSpans         all rows at once
+      ├─ RenderVertical         rows with vertical edges only
+      │  ├─ RenderSpans         many rows at once
+      │  └─ RenderPart          rows where an edge starts or ends
       ├─ RenderThin             thin lines with a solid color
       │  ├─ ThinRows            coverage of four rows at once
       │  ├─ RenderSpans         all rows at once

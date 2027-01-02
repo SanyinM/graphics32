@@ -415,7 +415,7 @@ begin
       List.Clear;
       if (not List.Add(PolyPolygon(Points), ClipRect, Polygon)) then
         continue;
-      if (Polygon.ThinTop < Polygon.ThinBottom) then
+      if (Polygon.Kind = pkThin) then
         Inc(Count);
       for j := 0 to 1 do
       begin

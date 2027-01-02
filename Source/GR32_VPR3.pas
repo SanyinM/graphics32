@@ -84,7 +84,8 @@ uses
   6. The buffer is all zeros again, ready for the next band or polygon.
 
   An upright rectangle with a solid color doesn't need the buffer, its spans are made
-  directly from the coordinates (RenderRect).
+  directly from the coordinates (RenderRect). Same for rows with vertical edges only, e.g.
+  all rows of a frame, or the middle of a rounded rectangle (RenderVertical).
 
   The polygon isn't clipped. Edges outside the clip rect are moved to its border,
   only their height matters there (AddOutsideEdge).
@@ -123,6 +124,14 @@ const
 type
   PFloatPointArray = GR32.PFloatPointArray;
 
+  // Polygons with a faster way to calculate some or all rows
+  TVPR3PolygonKind = (
+    pkNormal,
+    pkRect,                             // Upright rectangle (same as Bounds), see RenderRect
+    pkThin,                             // Has rows with only two edges that are close together, see FindThinRows
+    pkVertical                          // Has rows with vertical edges only, see FindVerticalRows
+  );
+
   // A polygon in a TVPR3PolygonList
   PVPR3Polygon = ^TVPR3Polygon;
   TVPR3Polygon = record
@@ -134,8 +143,10 @@ type
     ContourCount: Integer;
     Clipped: Boolean;                   // Partly outside the clip rect
     Bounds: TFloatRect;                 // Clipped
-    RectDirection: Integer;             // Upright rectangle (same as Bounds): 1 or -1, otherwise 0
-    ThinTop, ThinBottom: Integer;       // Rows with only two edges that are close together, see FindThinRows
+    Kind: TVPR3PolygonKind;             // The next ones are only valid for these kinds
+    RectDirection: Integer;             // pkRect: 1 or -1
+    ThinTop, ThinBottom: Integer;       // pkThin and pkVertical: These rows
+    FirstVertical, VerticalCount: Integer;
     ThinLine: Integer;
     ThinScale: Single;                  // 0 = these rows are not treated differently, see SetThinScale
     FirstRange: Integer;                // -1 = none, see AddRanges
@@ -147,6 +158,14 @@ type
     // values are 0.
     Top, Bottom: Integer;
     Clipped: LongBool;                  // Partly outside the clip rect
+  end;
+
+  // Relative to the polygon
+  PVPR3VerticalEdge = ^TVPR3VerticalEdge;
+  TVPR3VerticalEdge = record
+    Column: Integer;
+    Left, Right: Single;                // Added to the coverage of Column, and of the pixels after it
+    Top, Bottom: Single;
   end;
 
   // Polygons, all in the same arrays
@@ -161,10 +180,15 @@ type
     FRangeCount: Integer;
     FThinLines: array of TVPR3ThinLine;
     FThinLineCount: Integer;
+    FVerticalEdges: array of TVPR3VerticalEdge;
+    FVerticalCount: Integer;
     procedure AddRanges(var Polygon: TVPR3Polygon);
     procedure AddThinLine(var Polygon: TVPR3Polygon; const Edges: array of Integer; ColumnCount: Integer;
       Error: Single);
     procedure FindThinRows(var Polygon: TVPR3Polygon; const ClipRect: TFloatRect);
+{$ifndef VPR3_OMIT_FAST_VERTICAL_ROWS}
+    procedure FindVerticalRows(var Polygon: TVPR3Polygon);
+{$endif}
     procedure Grow(PointCount, ContourCount: Integer);
   public
     destructor Destroy; override;
@@ -222,6 +246,10 @@ type
 {$ifndef VPR3_OMIT_FAST_RECTS}
     procedure RenderRect(const Polygon: TVPR3Polygon; FirstRow, LastRow: Integer; Data: Pointer;
       const RenderSpans: TVPR3SpansProc);
+{$endif}
+{$ifndef VPR3_OMIT_FAST_VERTICAL_ROWS}
+    procedure RenderVertical(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
+      const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
 {$endif}
     procedure RenderPart(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
       const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
@@ -286,12 +314,20 @@ uses
 // These defines only disable the faster way, the shapes are then rendered like all others:
 //
 //   VPR3_OMIT_FAST_RECTS               Upright rectangles, see RenderRect
+//   VPR3_OMIT_FAST_VERTICAL_ROWS       Frames, the middle of rounded rectangles, see RenderVertical
 //   VPR3_OMIT_FAST_THIN_LINES          Thin lines, see RenderThin
 
 const
   // Render the spans if there are more than this. The values should fit in the L1 cache.
   MaxValues = 4096;
   MaxSpans = 512;
+  // See FindVerticalRows: At least MinVerticalRows + PointCount / 4 rows
+  MaxVerticalPoints = 128;
+  MinVerticalRows = 24;
+  // At least one edge as high as this
+  MinVerticalEdge = 8;
+  // Fewer equal rows are calculated like all others
+  MinEqualRows = 4;
   // See FindThinRows
   MaxThinPoints = 40;
   ThinMinRows = 24;
@@ -521,6 +557,7 @@ begin
   FContourCount := 0;
   FRangeCount := 0;
   FThinLineCount := 0;
+  FVerticalCount := 0;
 
   // Don't hold on to too much memory
   if (FPointCapacity > MaxMemorySize div SizeOf(TFloatPoint)) then
@@ -530,6 +567,7 @@ begin
     FPointCapacity := 0;
     FRanges := nil;
     FThinLines := nil;
+    FVerticalEdges := nil;
   end;
 end;
 
@@ -539,7 +577,10 @@ begin
   FContourCount := Polygon.FirstContour;
   if (Polygon.FirstRange >= 0) then
     FRangeCount := Polygon.FirstRange;
-  if (Polygon.ThinTop < Polygon.ThinBottom) then
+  if (Polygon.Kind = pkVertical) then
+    FVerticalCount := Polygon.FirstVertical
+  else
+  if (Polygon.Kind = pkThin) then
     FThinLineCount := Polygon.ThinLine;
 end;
 
@@ -791,11 +832,110 @@ begin
   if (not CutRows(0, True)) then
     Exit;
 
+  Polygon.Kind := pkThin;
   Polygon.ThinTop := First;
   Polygon.ThinBottom := Last;
   // Each pixel is the sum of some values up to the size in the inner parentheses
   AddThinLine(Polygon, Edges, ColumnCount, (16 + 3 * (Max(Width0, Width1) + H + 2)) / (1 shl 24));
 end;
+
+{$ifndef VPR3_OMIT_FAST_VERTICAL_ROWS}
+// The largest part without slanted edges, all rows if there are none. Horizontal edges don't
+// change the coverage. The vertical edges go to a list, sorted by X.
+procedure TVPR3PolygonList.FindVerticalRows(var Polygon: TVPR3Polygon);
+var
+  i, j, Count, Column: Integer;
+  P: PFloatPoint;
+  First, Edge: PVPR3VerticalEdge;
+  Top, Bottom, MinHeight, X, Y0, Y1, D: Single;
+begin
+  MinHeight := MinVerticalRows + Polygon.PointCount div 4;
+  Top := Polygon.Bounds.Top;
+  Bottom := Polygon.Bounds.Bottom;
+  if (Bottom - Top < MinHeight) then
+    Exit;
+
+  // Most polygons don't have a long vertical edge, e.g. ellipses. Compare the bits, faster on x86.
+  P := @FPoints[Polygon.FirstPoint];
+  i := Polygon.PointCount - 1;
+  while (i > 0) and ((PInteger(@P.X)^ <> PInteger(@PFloatPoint(P + 1).X)^) or
+    (Abs(P.Y - PFloatPoint(P + 1).Y) < MinVerticalEdge)) do
+  begin
+    Inc(P);
+    Dec(i);
+  end;
+  if (i = 0) then
+    Exit;
+
+  if (FVerticalCount + Polygon.PointCount > Length(FVerticalEdges)) then
+    SetLength(FVerticalEdges, Max(FVerticalCount + Polygon.PointCount, Length(FVerticalEdges) * 2));
+  First := @FVerticalEdges[FVerticalCount];
+  Count := 0;
+  P := @FPoints[Polygon.FirstPoint];
+  for i := Polygon.FirstContour to Polygon.FirstContour + Polygon.ContourCount - 1 do
+  begin
+    for j := 1 to FContours[i].EdgeCount do
+    begin
+      X := P.X;
+      Y0 := P.Y;
+      Inc(P);
+      Y1 := P.Y;
+      D := 1;
+      if (Y0 > Y1) then
+      begin
+        D := -1;
+        Y1 := Y0;
+        Y0 := P.Y;
+      end;
+      if (Y0 = Y1) or (Y1 <= Top) or (Y0 >= Bottom) then
+        continue;
+
+      if (X <> P.X) then
+      begin
+        // Slanted, keep the larger part
+        if (Y0 - Top > Bottom - Y1) then
+          Bottom := Y0
+        else
+          Top := Y1;
+        if (Bottom - Top < MinHeight) then
+          Exit;
+        continue;
+      end;
+
+      X := EnsureRange(X, Polygon.Bounds.Left, Polygon.Bounds.Right) - Polygon.Left;
+      Column := Truncate(X);
+      X := X - Column;
+      Edge := First + Count;
+      Inc(Count);
+      while (Edge <> First) and (PVPR3VerticalEdge(Edge - 1).Column > Column) do
+      begin
+        Edge^ := PVPR3VerticalEdge(Edge - 1)^;
+        Dec(Edge);
+      end;
+      Edge.Column := Column;
+      Edge.Left := D * (1 - X);
+      Edge.Right := D * X;
+      Edge.Top := Max(Y0, Top) - Polygon.Top;
+      Edge.Bottom := Min(Y1, Bottom) - Polygon.Top;
+    end;
+    Inc(P);
+  end;
+  if (Count = 0) then
+    Exit;
+
+  // A row that is cut by a slanted edge doesn't count
+  Polygon.ThinTop := Polygon.Top;
+  if (Top > Polygon.Bounds.Top) then
+    Polygon.ThinTop := RoundUp(Top);
+  Polygon.ThinBottom := Polygon.Top + Polygon.Height;
+  if (Bottom < Polygon.Bounds.Bottom) then
+    Polygon.ThinBottom := RoundDown(Bottom);
+  Polygon.Kind := pkVertical;
+  Polygon.FirstVertical := FVerticalCount;
+  Polygon.VerticalCount := Count;
+  Inc(FVerticalCount, Count);
+end;
+{$endif}
 
 {$ifndef VPR3_OMIT_FAST_RECTS}
 // 0 = not an upright rectangle, otherwise the sign of the coverage
@@ -931,19 +1071,29 @@ begin
   Polygon.Width := RoundUp(MaxX) - Polygon.Left;
   Polygon.Height := RoundUp(MaxY) - Polygon.Top;
 
-  Polygon.RectDirection := 0;
-{$ifndef VPR3_OMIT_FAST_RECTS}
-  if (Length(Points) = 1) then
-    Polygon.RectDirection := GetRectDirection(Points[0]);
-{$endif}
-
-  Polygon.ThinTop := 0;
-  Polygon.ThinBottom := 0;
+  Polygon.Kind := pkNormal;
   Polygon.ThinScale := 0;
-  // Most polygons are too low
-  if (Polygon.RectDirection = 0) and (Polygon.Height >= ThinMinRows) and (Polygon.Height >= Polygon.PointCount) and
-    (Polygon.ContourCount = 1) and (Polygon.PointCount <= MaxThinPoints + 1) then
-    FindThinRows(Polygon, ClipRect);
+  if (Polygon.PointCount <= MaxVerticalPoints) then
+  begin
+{$ifndef VPR3_OMIT_FAST_RECTS}
+    if (Length(Points) = 1) and (Polygon.PointCount <= 6) then
+    begin
+      Polygon.RectDirection := GetRectDirection(Points[0]);
+      if (Polygon.RectDirection <> 0) then
+        Polygon.Kind := pkRect;
+    end;
+{$endif}
+    // Most polygons are too low
+    if (Polygon.Height >= ThinMinRows) and (Polygon.Kind = pkNormal) then
+    begin
+{$ifndef VPR3_OMIT_FAST_VERTICAL_ROWS}
+      FindVerticalRows(Polygon);
+{$endif}
+      if (Polygon.Kind = pkNormal) and (Polygon.Height >= Polygon.PointCount) and (Polygon.ContourCount = 1) and
+        (Polygon.PointCount <= MaxThinPoints + 1) then
+        FindThinRows(Polygon, ClipRect);
+    end;
+  end;
 
   Polygon.FirstRange := -1;
   // Low contours, e.g. text, are skipped as a whole
@@ -1288,7 +1438,8 @@ end;
 
 function HasThinRows(const Polygon: TVPR3Polygon; const RenderSpans: TVPR3SpansProc): Boolean;
 begin
-  Result := (Polygon.ThinScale > 0) and (Polygon.ThinTop < Polygon.ThinBottom) and (Assigned(RenderSpans));
+  Result := (Polygon.Kind = pkVertical) or
+    ((Polygon.Kind = pkThin) and (Polygon.ThinScale > 0) and (Assigned(RenderSpans)));
 end;
 
 // Rows with only two edges that are close together, see FindThinRows
@@ -1374,6 +1525,263 @@ begin
   Span.Values := Values;
   Inc(Span);
 end;
+
+{$ifndef VPR3_OMIT_FAST_VERTICAL_ROWS}
+// Pixels with the same coverage. Solid = spans with a single value are possible.
+procedure AddPixels(FirstSpan: PVPR3Span; var Span: PVPR3Span; var Dst: PSingle; X, Y, Count: Integer; Value: Single;
+  Solid: Boolean);
+const
+  MinSolid = 16;                        // Shorter ones are faster together with the pixels next to them
+begin
+  if (Count <= 0) or ((Solid) and (Abs(Value) < MinCoverage)) then
+    Exit;
+
+  Solid := (Solid) and (Count >= MinSolid);
+  if (Solid) or (Span = FirstSpan) or (PVPR3Span(Span - 1).X + PVPR3Span(Span - 1).Count <> X) then
+  begin
+    AddSpan(Span, X, Y, 0, Dst);
+    if (Solid) then
+    begin
+      PVPR3Span(Span - 1).Count := -Count;
+      Dst^ := Value;
+      Inc(Dst);
+      Exit;
+    end;
+  end;
+  Inc(PVPR3Span(Span - 1).Count, Count);
+  FillLongWord(Dst^, Count, PCardinal(@Value)^);
+  Inc(Dst, Count);
+end;
+
+// Rows with vertical edges only, also more than a band. The coverage is the same from one
+// edge to the next, and all rows are the same up to the next start or end of an edge.
+//
+// The values must have the same rounding as those of AddEdges and SumBlocks, so they are
+// added in the same order: First the edges of a pixel, then four pixels, then the sum to
+// the left of them. Rows where an edge starts or ends are left to RenderPart.
+procedure TVPR3Rasterizer.RenderVertical(List: TVPR3PolygonList; const Polygon: TVPR3Polygon; FirstY, LastY: Integer;
+  const RenderSpan: TRenderSpanProc; Data: Pointer; const RenderSpans: TVPR3SpansProc);
+type
+  TPixel = record
+    Column, Count: Integer;             // Count: Edges
+    Value: Single;
+  end;
+var
+  Pixels: array[0..2 * MaxVerticalPoints] of TPixel;
+  Dst: PSingle;
+  Span: PVPR3Span;
+
+  procedure Flush;
+  var
+    i, Count: Integer;
+  begin
+    Count := (PByte(Span) - PByte(FSpans)) div SizeOf(TVPR3Span);
+    if (not Assigned(RenderSpans)) then
+    begin
+      for i := 0 to Count - 1 do
+        RenderVisible(FSpans[i], RenderSpan, Data);
+    end else
+    if (Count > 0) then
+      RenderSpans(Data, FSpans, Count, FRow, ((PByte(Dst) - PByte(FRow)) div SizeOf(Single) + 3) and (not 3));
+    Dst := PSingle(FRow);
+    Span := FSpans;
+  end;
+
+var
+  i, Row, LastRow, NextRow, FirstRow, X, Y, Count, Last, Block, Column, Winding: Integer;
+  Edge: PVPR3VerticalEdge;
+  Y0, Y1, Next, Value: Single;
+  Values: array[0..3] of Single;
+  RowSpan: PVPR3Span;
+  Solid: Boolean;
+begin
+  (*
+  ** One row of a frame with vertical edges at 0.5, 2, 10 and 11.5:
+  **
+  **    Edges       |     |                               |     |
+  **    Pixel     0   1   2   3   4   5   6   7   8   9   10  11  12
+  **    Added    0.5 0.5 -1                               1  -0.5 -0.5
+  **    Coverage 0.5  1   0   0   0   0   0   0   0   0   1  0.5  0
+  **    Spans    |       |   Skipped                     |       |
+  **
+  ** Only the pixels with edges are in Pixels, everything between them has the same coverage.
+  ** Long parts are solid spans, or skipped if it's zero.
+  **
+  ** The rows from top to bottom:
+  **
+  **        +---------------+     An edge starts here: RenderPart
+  **        |   +-------+   |     Another one: RenderPart
+  **        |   |       |   |  \
+  **        |   |       |   |   > All the same: Calculate one, copy the spans for the others
+  **        |   |       |   |  /
+  **        |   +-------+   |     An edge ends here: RenderPart
+  **        +---------------+
+  **
+  ** SumBlocks adds four pixels (a, b, c, d) at once, and then the sum to the left of them:
+  **
+  **    a,  b + a,  (c + b) + a,  (d + c) + (b + a)
+  **
+  ** It's the same here, otherwise the rounding would change.
+  *)
+
+  Reserve(Polygon.Width, 1);
+  Solid := Assigned(RenderSpans);
+  Row := FirstY - Polygon.Top;
+  LastRow := LastY - Polygon.Top;
+  FirstRow := Row;                      // FirstRow..Row - 1: For RenderPart
+  Dst := PSingle(FRow);
+  Span := FSpans;
+  while (Row <= LastRow) do
+  begin
+    // The pixels with edges, sorted
+    Next := LastRow + 1;
+    Last := -1;
+    Count := 0;                         // Most edges in the same pixel
+    Edge := @List.FVerticalEdges[Polygon.FirstVertical];
+    for i := 1 to Polygon.VerticalCount do
+    begin
+      Y0 := Row;
+      Y1 := Row + 1;
+      if (Edge.Top > Y0) then
+      begin
+        Y0 := Edge.Top;
+        if (Y0 < Next) then
+          Next := Y0;
+      end;
+      if (Edge.Bottom < Y1) then
+        Y1 := Edge.Bottom;
+      if (Y0 < Y1) then
+      begin
+        if (Edge.Bottom < Next) then
+          Next := Edge.Bottom;
+        if (Last < 0) or (Pixels[Last].Column <= Edge.Column) then
+        begin
+          if (Last < 0) or (Pixels[Last].Column < Edge.Column) then
+          begin
+            Inc(Last);
+            Pixels[Last].Column := Edge.Column;
+            Pixels[Last].Count := 0;
+            Pixels[Last].Value := 0;
+          end;
+          Inc(Last);
+          Pixels[Last].Column := Edge.Column + 1;
+          Pixels[Last].Count := 0;
+          Pixels[Last].Value := 0;
+        end;
+        if (Y1 - Y0 < 1) then
+          Count := 3;                   // Starts or ends here
+        Pixels[Last - 1].Value := Pixels[Last - 1].Value + Edge.Left;
+        Inc(Pixels[Last - 1].Count);
+        Pixels[Last].Value := Pixels[Last].Value + Edge.Right;
+        Inc(Pixels[Last].Count);
+        Count := Max(Count, Max(Pixels[Last - 1].Count, Pixels[Last].Count));
+      end;
+      Inc(Edge);
+    end;
+    NextRow := Max(Truncate(Next), Row + 1);
+    Y := Polygon.Top + Row;
+
+    // The order only matters for three or more edges, and here they are sorted
+    if (Count > 2) or (NextRow - Row < MinEqualRows) then
+    begin
+      Row := Min(NextRow, FirstRow + VPR3BandHeight);
+      if (Row <= LastRow) and (Row - FirstRow < VPR3BandHeight) then
+        continue;
+      NextRow := Row;
+    end;
+    if (Row > FirstRow) then
+    begin
+      Flush;
+      RenderPart(List, Polygon, Polygon.Top + FirstRow, Polygon.Top + Row - 1, RenderSpan, Data, RenderSpans);
+      Reserve(Polygon.Width, 1);
+      Dst := PSingle(FRow);
+      Span := FSpans;
+      FirstRow := Row;
+      if (Row = NextRow) then
+        continue;
+    end;
+
+    RowSpan := Span;
+    X := 0;
+    if (Last >= 0) then
+      X := Pixels[0].Column;
+    Value := 0;                         // Coverage from X to the next pixel with edges
+    Block := 0;
+    i := 0;
+    while (i <= Last) do
+    begin
+      Count := Pixels[i].Column shr BlockShift - Block;
+      if (Count > 0) then
+      begin
+        Inc(Block, Count);
+        if (Count > MinGapBlocks) and (i > 0) then
+        begin
+          // Gap, see RenderBand. Fillers and LCD need the same spans.
+          Winding := SolidWinding(Value);
+          if (Winding = 0) or ((Winding <> NotSolid) and (Winding <> Value)) then
+          begin
+            Count := (Block - Count + 1) * BlockSize - X;
+            AddPixels(RowSpan, Span, Dst, Polygon.Left + X, Y, Count, Value, Solid);
+            Inc(X, Count);
+            Value := Winding;
+            if (Winding = 0) then
+              X := Block * BlockSize;
+          end;
+        end;
+      end;
+
+      // Four pixels, like SumBlocks
+      Column := Pixels[i].Column and (not 3);
+      Values[0] := 0;
+      Values[1] := 0;
+      Values[2] := 0;
+      Values[3] := 0;
+      repeat
+        Values[Pixels[i].Column and 3] := Pixels[i].Value;
+        Inc(i);
+      until (i > Last) or (Pixels[i].Column and (not 3) <> Column);
+      Values[3] := Values[3] + Values[2];
+      Values[2] := Values[2] + Values[1];
+      Values[1] := Values[1] + Values[0];
+      Values[3] := Values[3] + Values[1];
+      Values[2] := Values[2] + Values[0];
+
+      if (X < Column) then
+      begin
+        Count := Min(Column, Polygon.Width) - X;
+        AddPixels(RowSpan, Span, Dst, Polygon.Left + X, Y, Count, Value, Solid);
+        X := Column;
+      end;
+      for Count := X - Column to 3 do
+      begin
+        Values[Count] := Values[Count] + Value;
+        if (X < Polygon.Width) then
+          AddPixels(RowSpan, Span, Dst, Polygon.Left + X, Y, 1, Values[Count], Solid);
+        Inc(X);
+      end;
+      Value := Values[3];
+    end;
+
+    // Copy the spans for the other rows, as many as possible
+    Count := (PByte(Span) - PByte(RowSpan)) div SizeOf(TVPR3Span);
+    if (Count > 0) then
+      NextRow := Min(NextRow, Row + 1 + (MaxSpans - (PByte(Span) - PByte(FSpans)) div SizeOf(TVPR3Span)) div Count);
+    for i := 1 to (NextRow - Row - 1) * Count do
+    begin
+      AddSpan(Span, RowSpan.X, RowSpan.Y + 1, RowSpan.Count, RowSpan.Values);
+      Inc(RowSpan);
+    end;
+    Row := NextRow;
+    FirstRow := Row;
+
+    if (Row > LastRow) or
+      ((PByte(Span) - PByte(FSpans)) div SizeOf(TVPR3Span) + 3 * Polygon.VerticalCount > MaxSpans) or
+      (PByte(Dst) - PByte(FRow) > MaxValues * SizeOf(Single)) then
+      Flush;
+  end;
+  Flush;
+end;
+{$endif}
 
 {$ifndef VPR3_OMIT_FAST_RECTS}
 // A single upright rectangle with a solid color, also horizontal and vertical lines. Doesn't need
@@ -1655,21 +2063,29 @@ begin
   Completed := False;
   FActive := True;
   try
+    if (Polygon.Kind <> pkNormal) then
+    begin
 {$ifndef VPR3_OMIT_FAST_RECTS}
-    if (Polygon.RectDirection <> 0) and (Assigned(RenderSpans)) then
-    begin
-      RenderRect(Polygon, FirstY - Polygon.Top, LastY - Polygon.Top, Data, RenderSpans);
-      FirstY := LastY + 1;
-    end else
+      if (Polygon.Kind = pkRect) and (Assigned(RenderSpans)) then
+      begin
+        RenderRect(Polygon, FirstY - Polygon.Top, LastY - Polygon.Top, Data, RenderSpans);
+        FirstY := LastY + 1;
+      end else
 {$endif}
-    // Up to three parts if there are thin rows
-    if (HasThinRows(Polygon, RenderSpans)) and (FirstY < Polygon.ThinBottom) and (LastY >= Polygon.ThinTop) then
-    begin
-      if (FirstY < Polygon.ThinTop) then
-        RenderPart(List, Polygon, FirstY, Polygon.ThinTop - 1, RenderSpan, Data, RenderSpans);
-      Last := Min(LastY, Polygon.ThinBottom - 1);
-      RenderThin(List, Polygon, Max(FirstY, Polygon.ThinTop), Last, RenderSpan, Data, RenderSpans);
-      FirstY := Last + 1;
+      // Up to three parts if there are thin rows, or some with vertical edges only
+      if (HasThinRows(Polygon, RenderSpans)) and (FirstY < Polygon.ThinBottom) and (LastY >= Polygon.ThinTop) then
+      begin
+        if (FirstY < Polygon.ThinTop) then
+          RenderPart(List, Polygon, FirstY, Polygon.ThinTop - 1, RenderSpan, Data, RenderSpans);
+        Last := Min(LastY, Polygon.ThinBottom - 1);
+{$ifndef VPR3_OMIT_FAST_VERTICAL_ROWS}
+        if (Polygon.Kind = pkVertical) then
+          RenderVertical(List, Polygon, Max(FirstY, Polygon.ThinTop), Last, RenderSpan, Data, RenderSpans)
+        else
+{$endif}
+          RenderThin(List, Polygon, Max(FirstY, Polygon.ThinTop), Last, RenderSpan, Data, RenderSpans);
+        FirstY := Last + 1;
+      end;
     end;
     if (FirstY <= LastY) then
       RenderPart(List, Polygon, FirstY, LastY, RenderSpan, Data, RenderSpans);
@@ -1694,7 +2110,7 @@ begin
   while (Y < Bottom) do
   begin
     Last := Y + VPR3BandHeight - 1;
-    if (HasThinRows(Polygon, RenderSpans)) then
+    if (Polygon.Kind <> pkNormal) and (HasThinRows(Polygon, RenderSpans)) then
     begin
       // All thin rows at once
       if (Y < Polygon.ThinTop) then
