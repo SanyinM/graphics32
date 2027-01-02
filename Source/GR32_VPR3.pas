@@ -305,8 +305,8 @@ uses
   {$EXCESSPRECISION OFF}
 {$ifend}
 
-// SSE2 not tested with FPC
-{$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2)) and (not defined(FPC))}
+// The x64 code needs the Windows calling convention
+{$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2)) and (defined(MSWINDOWS))}
   {$define VPR3_SSE2}
 {$ifend}
 

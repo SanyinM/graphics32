@@ -34,8 +34,8 @@ interface
 
 {$include GR32.inc}
 
-// SSE2 not tested with FPC
-{$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2)) and (not defined(FPC))}
+// The x64 code needs the Windows calling convention
+{$if (not defined(PUREPASCAL)) and (not defined(OMIT_SSE2)) and (defined(MSWINDOWS))}
   {$define VPR3_SSE2}
 {$ifend}
 
@@ -79,7 +79,7 @@ implementation
 //      CopyContour
 //
 //------------------------------------------------------------------------------
-procedure CopyContour_SSE2(Src, Dst: PFloatPoint; Count: Integer; var Bounds: TBounds);
+procedure CopyContour_SSE2(Src, Dst: PFloatPoint; Count: Integer; var Bounds: TBounds); {$if defined(TARGET_x86) and defined(FPC)}assembler;{$ifend} {$if defined(TARGET_x64) and defined(FPC)}assembler; nostackframe;{$ifend}
 asm
 {$if defined(TARGET_x64)}
   // RCX <- Src
@@ -232,12 +232,14 @@ end;
 // Q = 0 if the edge stays in the first pixel.
 //
 // Pieces with more pixels (@Wide) get the same values as in AddEdge_Pas.
-procedure AddEdges_SSE2(Buffer: PVPR3Buffer; P: PFloatPoint; Count: Integer);
+procedure AddEdges_SSE2(Buffer: PVPR3Buffer; P: PFloatPoint; Count: Integer); {$if defined(TARGET_x86) and defined(FPC)}assembler;{$ifend}
+{$if defined(TARGET_x64) and defined(FPC)}begin{$ifend}
 asm
 {$if defined(TARGET_x64)}
   // RCX <- Buffer
   // RDX <- P
   // R8D <- Count
+{$if not defined(FPC)}
   .PUSHNV RBX
   .PUSHNV RSI
   .PUSHNV RDI
@@ -245,6 +247,7 @@ asm
   .PUSHNV R13
   .SAVENV XMM6
   .SAVENV XMM7
+{$ifend}
 
         MOV       RBX, RDX
         XOR       R9D, R9D                      // R9 <- Number of pieces * 4
@@ -1925,6 +1928,9 @@ asm
         POP       ESI
         POP       EBX
 {$ifend}
+{$if defined(TARGET_x64) and defined(FPC)}
+end['RBX', 'RSI', 'RDI', 'R12', 'R13', 'XMM6', 'XMM7'];
+{$ifend}
 end;
 
 
@@ -1934,7 +1940,8 @@ end;
 //
 //------------------------------------------------------------------------------
 procedure CalcRanges_SSE2(P: PFloatPoint; Range: PVPR3Range; Count: Integer; const Bounds: TFloatRect;
-  Origin: Single);
+  Origin: Single); {$if defined(TARGET_x86) and defined(FPC)}assembler;{$ifend}
+{$if defined(TARGET_x64) and defined(FPC)}begin{$ifend}
 asm
 {$if defined(TARGET_x64)}
   // RCX <- P
@@ -1942,7 +1949,9 @@ asm
   // R8D <- Count
   // R9 <- Bounds
   // Stack <- Origin
+{$if not defined(FPC)}
   .SAVENV XMM6
+{$ifend}
         MOVSS     XMM3, Origin
         SHUFPS    XMM3, XMM3, 0
         XORPS     XMM5, XMM5
@@ -2059,6 +2068,9 @@ asm
         JG        @Range
         POP       EBX
 {$ifend}
+{$if defined(TARGET_x64) and defined(FPC)}
+end['XMM6'];
+{$ifend}
 end;
 
 
@@ -2067,7 +2079,8 @@ end;
 //      SumBlocks
 //
 //------------------------------------------------------------------------------
-procedure SumBlocks_SSE2(Src, Dst: PSingleArray; Map: PByte; Count: Integer; Sum: Single);
+procedure SumBlocks_SSE2(Src, Dst: PSingleArray; Map: PByte; Count: Integer; Sum: Single); {$if defined(TARGET_x86) and defined(FPC)}assembler;{$ifend}
+{$if defined(TARGET_x64) and defined(FPC)}begin{$ifend}
 asm
 {$if defined(TARGET_x64)}
   // RCX <- Src
@@ -2152,6 +2165,9 @@ asm
         JNZ       @Loop
         POP       EBX
 {$ifend}
+{$if defined(TARGET_x64) and defined(FPC)}
+end;
+{$ifend}
 end;
 
 
@@ -2171,7 +2187,7 @@ end;
 //
 // It always starts inside a run, so nothing is needed from the blocks before. The last three
 // bits don't have enough neighbours, so the next step is 29.
-function FindRuns_SSE2(Map: PByte; Count: Integer; Runs: PInteger): PInteger;
+function FindRuns_SSE2(Map: PByte; Count: Integer; Runs: PInteger): PInteger; {$if defined(TARGET_x86) and defined(FPC)}assembler;{$ifend} {$if defined(TARGET_x64) and defined(FPC)}assembler; nostackframe;{$ifend}
 asm
 {$if MinGapBlocks <> 4}{$message error 'FindRuns_SSE2 needs MinGapBlocks = 4'}{$ifend}
 {$if defined(TARGET_x64)}
@@ -2332,7 +2348,7 @@ end;
 //      SolidWinding
 //
 //------------------------------------------------------------------------------
-function SolidWinding_SSE2(Value: Single): Integer;
+function SolidWinding_SSE2(Value: Single): Integer; {$if defined(TARGET_x86) and defined(FPC)}assembler;{$ifend} {$if defined(TARGET_x64) and defined(FPC)}assembler; nostackframe;{$ifend}
 asm
 {$if defined(TARGET_x64)}
   // XMM0 <- Value
@@ -2369,7 +2385,7 @@ end;
 //
 //------------------------------------------------------------------------------
 // Branchless, the points are hard to predict
-function CopyNeeded_SSE2(Src, Dst: PFloatPoint; Count: Integer; const Bounds: TFloatRect): PFloatPoint;
+function CopyNeeded_SSE2(Src, Dst: PFloatPoint; Count: Integer; const Bounds: TFloatRect): PFloatPoint; {$if defined(TARGET_x86) and defined(FPC)}assembler;{$ifend} {$if defined(TARGET_x64) and defined(FPC)}assembler; nostackframe;{$ifend}
 asm
 {$if defined(TARGET_x64)}
   // RCX <- Src
@@ -2496,12 +2512,15 @@ end;
 const
   ThinEdgeSize = SizeOf(TVPR3ThinEdge);
 
-procedure ThinRows_SSE2(Thin: PVPR3Thin; Dst: PSingle);
+procedure ThinRows_SSE2(Thin: PVPR3Thin; Dst: PSingle); {$if defined(TARGET_x86) and defined(FPC)}assembler;{$ifend}
 {$if defined(TARGET_x64)}
+{$if defined(FPC)}begin{$ifend}
 asm
         // RCX = Thin, RDX = Dst
+{$if not defined(FPC)}
         .SAVENV XMM6
         .SAVENV XMM7
+{$ifend}
 @Rows:
         // Both ends of the edges, same as in AddEdges. First the right edge.
         XORPS     XMM7, XMM7                    // XMM7 <- Errors of flat edges
@@ -2639,6 +2658,9 @@ asm
         MOVAPS    [RCX].TVPR3Thin.Rows, XMM0
         SUB       [RCX].TVPR3Thin.Count, 4
         JG        @Rows
+{$if defined(FPC)}
+end['XMM6', 'XMM7'];
+{$ifend}
 end;
 {$else}
 asm

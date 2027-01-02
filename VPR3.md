@@ -207,7 +207,7 @@ TPolygonRenderer32VPR3.PolyPolygonFS
             └─ RenderVisible    fillers and LCD, trims the ends, calls RenderSpan
 ```
 
-`CopyContour`, `CopyNeeded`, `CalcRanges`, `AddEdges`, `SumBlocks`, `FindRuns` and `SolidWinding` have a Pascal and an SSE2 version, see [CPU Feature Detection](docs/guide/cpu-feature-detection.md). Only the Pascal versions are used with FPC. `ThinRows` only has an SSE2 version, without it all rows are rendered as usual.
+`CopyContour`, `CopyNeeded`, `CalcRanges`, `AddEdges`, `SumBlocks`, `FindRuns` and `SolidWinding` have a Pascal and an SSE2 version, see [CPU Feature Detection](docs/guide/cpu-feature-detection.md). The SSE2 versions are also used with FPC, but only on Windows, because the x64 code needs the Windows calling convention. `ThinRows` only has an SSE2 version, without it all rows are rendered as usual.
 
 ## Usage
 
